@@ -42,6 +42,14 @@ fn completion_has_no_z_suffix() {
 }
 
 #[test]
+fn completion_survives_infinite_or_huge_remaining() {
+    let now = Local.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
+    for r in [f64::INFINITY, f64::NAN, 1e300, 9.2e15, -1e300] {
+        assert_eq!(completion_iso(now, r), "2026-12-01T10:00:00.000000", "remaining {r}");
+    }
+}
+
+#[test]
 fn urgency_thresholds_at_exact_boundaries() {
     assert_eq!(urgency(30.1), Urgency::Normal);
     assert_eq!(urgency(30.0), Urgency::Warn);

@@ -39,8 +39,11 @@ pub fn format_mmss(seconds: f64) -> String {
 }
 
 /// Local ISO 8601 without offset or `Z`, microsecond precision (Dart `toIso8601String` shape).
+/// A remaining time that is not finite or does not fit a date gives `now`.
 pub fn completion_iso(now_local: DateTime<Local>, remaining: f64) -> String {
-    let end = now_local + Duration::milliseconds((remaining * 1000.0) as i64);
+    let end = Duration::try_milliseconds((remaining * 1000.0) as i64) // NaN casts to 0, ±inf saturate
+        .and_then(|d| now_local.checked_add_signed(d))
+        .unwrap_or(now_local);
     end.format("%Y-%m-%dT%H:%M:%S%.6f").to_string()
 }
 
