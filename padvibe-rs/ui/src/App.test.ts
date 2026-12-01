@@ -20,7 +20,7 @@ function app() {
   state.set({
     banks: [{ id: 'b', name: 'Main', pads: [pad({ keyboardShortcut: 'Q', state: 'stopped' })] }],
     activeBank: 0, faders: [], masterVolume: 1,
-    settings: { gridColumns: 5 },
+    settings: { gridColumns: 5 }, engine: { status: 'ready' },
   } as unknown as StateSnapshot);
   comp = mount(App, { target: document.body });
   flushSync();

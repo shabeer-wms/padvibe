@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { get } from 'svelte/store';
   import { assignFile } from '../lib/api';
   import { act } from '../lib/act';
-  import { isSupportedAudio } from '../lib/dialogs';
+  import { dialogStack } from '../lib/dialogs';
+  import { tileIndexAt, validDropExtension } from '../lib/dragdrop';
   import { gridColumns } from '../lib/format';
   import { onFileDrop, pushNotice, state as appState, transport } from '../lib/stores';
   import type { PadView } from '../lib/types';
@@ -23,14 +25,16 @@
     { id: 'background', label: 'BACKGROUND', items: pads.filter((x) => x.pad.isBackground) },
   ].filter((s) => s.id === 'foreground' || s.items.length > 0));
 
-  // Native file drops carry a pointer position; assign the first file to the tile under it.
+  // Native file drops carry a pointer position (CSS pixels); assign the first file to the tile under it.
   $effect(() => {
     const un = onFileDrop(({ paths, x, y }) => {
-      const tile = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-pad]');
       const path = paths[0];
-      if (!tile || !path) return;
-      if (!isSupportedAudio(path)) return pushNotice(`Unsupported file type: ${path.split(/[\\/]/).pop()}`);
-      act(assignFile(Number(tile.dataset.pad), path));
+      if (!path || get(dialogStack).length > 0) return;
+      const tiles = [...document.querySelectorAll<HTMLElement>('[data-pad]')];
+      const hit = tileIndexAt(x, y, tiles.map((t) => t.getBoundingClientRect()));
+      if (hit === null) return;
+      if (!validDropExtension(path)) return pushNotice(`Unsupported file type: ${path.split(/[\\/]/).pop()}`);
+      act(assignFile(Number(tiles[hit].dataset.pad), path));
     });
     return () => void un.then((f) => f());
   });

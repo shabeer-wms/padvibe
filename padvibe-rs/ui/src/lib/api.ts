@@ -60,6 +60,7 @@ export const deleteBank = (i: number) => invoke<void>('delete_bank', { i });
 export const selectAudioDevice = (name: string | null) =>
   invoke<void>('select_audio_device', { name });
 export const refreshAudioDevices = () => invoke<void>('refresh_audio_devices');
+export const refreshMidiDevices = () => invoke<void>('refresh_midi_devices');
 export const midiConnect = (name: string) => invoke<void>('midi_connect', { name });
 export const midiDisconnect = () => invoke<void>('midi_disconnect');
 export const startLearn = (target: LearnTarget) => invoke<void>('start_learn', { target });

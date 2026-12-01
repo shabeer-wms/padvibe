@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mockTauri } from '../test/mockTauri';
 import { emptyPad, pad } from '../test/fixtures';
 import { get } from 'svelte/store';
+import { dialogStack } from '../lib/dialogs';
 import { notices, state, transport } from '../lib/stores';
 import type { StateSnapshot } from '../lib/types';
 import PadGrid from './PadGrid.svelte';
@@ -47,16 +48,36 @@ describe('PadGrid', () => {
     expect(document.querySelector('[data-pad="0"]')!.classList.contains('playing')).toBe(false);
   });
 
-  it('dropped_file_assigns_to_tile_under_pointer_and_rejects_other_types', async () => {
+  it('drop_maps_pointer_to_tile_and_rejects_bad_extension_with_toast', async () => {
     const tauri = mockTauri({ get_waveform: [] });
     state.set(snapshot());
     comp = mount(PadGrid, { target: document.body });
     flushSync();
-    document.elementFromPoint = () => document.querySelector('[data-pad="1"] .hit');
-    await tauri.emit('file_drop', { paths: ['/x/clip.WAV'], x: 5, y: 5 });
+    // jsdom has no layout: give the tiles 100x100 boxes side by side, so (150, 50) is tile 1.
+    document.querySelectorAll<HTMLElement>('[data-pad]').forEach((t, n) => {
+      t.getBoundingClientRect = () => ({ left: n * 100, right: n * 100 + 100, top: 0, bottom: 100 }) as DOMRect;
+    });
+    await tauri.emit('file_drop', { paths: ['/x/clip.WAV'], x: 150, y: 50 });
     await vi.waitFor(() => expect(tauri.lastArgs('assign_file')).toEqual({ i: 1, path: '/x/clip.WAV' }));
-    await tauri.emit('file_drop', { paths: ['/x/notes.txt'], x: 5, y: 5 });
+    await tauri.emit('file_drop', { paths: ['/x/notes.txt'], x: 150, y: 50 });
     await vi.waitFor(() => expect(tauri.calls.filter((c) => c.cmd === 'assign_file')).toHaveLength(1));
     expect(get(notices).map((n) => n.text)).toContain('Unsupported file type: notes.txt');
+  });
+
+  it('drops_are_ignored_while_a_dialog_is_open', async () => {
+    notices.set([]);
+    const tauri = mockTauri({ get_waveform: [] });
+    state.set(snapshot());
+    comp = mount(PadGrid, { target: document.body });
+    flushSync();
+    document.querySelectorAll<HTMLElement>('[data-pad]').forEach((t) => {
+      t.getBoundingClientRect = () => ({ left: 0, right: 100, top: 0, bottom: 100 }) as DOMRect;
+    });
+    dialogStack.set([{ kind: 'settings', section: 'general' }]);
+    await tauri.emit('file_drop', { paths: ['/x/clip.wav'], x: 5, y: 5 });
+    await tauri.emit('file_drop', { paths: ['/x/notes.txt'], x: 5, y: 5 });
+    expect(tauri.calls.some((c) => c.cmd === 'assign_file')).toBe(false);
+    expect(get(notices)).toEqual([]);
+    dialogStack.set([]);
   });
 });

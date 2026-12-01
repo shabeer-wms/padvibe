@@ -39,7 +39,11 @@ const banks: BankView[] = [
   { id: 'b4', name: 'മലയാളം · हिन्दी · العربية', pads: pads(INTL_FG, [], FG_DUR, ['മഴ', 'Lo-fi Loop', 'كافيه', 'आग', 'Ocean'], BG_DUR) },
 ];
 
-const urlTheme = new URLSearchParams(location.search).get('theme');
+const query = new URLSearchParams(location.search);
+const urlTheme = query.get('theme');
+// ?splash=1 starts with the engine opening for 3 s, ?splash=error with a failed engine,
+// ?splash=fatal with a database from a newer version: for looking at the start-up screens.
+const urlSplash = query.get('splash');
 const snap: StateSnapshot = {
   banks, activeBank: 0, masterVolume: 0.9,
   faders: [
@@ -56,11 +60,14 @@ const snap: StateSnapshot = {
     { id: 1, name: 'Scarlett 18i20', channels: 8, isDefault: false, isSelected: false },
     { id: 2, name: 'MacBook Pro Speakers', channels: 2, isDefault: false, isSelected: false },
   ],
-  midiDevices: [{ name: 'RODECaster Pro', connected: true }],
+  midiDevices: [{ name: 'RODECaster Pro', connected: true }, { name: 'Launchpad Mini', connected: false }],
   engine: { status: 'ready', message: null, sampleRate: 48000, deviceName: 'Scarlett 2i2' },
   http: { kind: 'running' }, timerSocket: { kind: 'running' }, localIp: '192.168.1.20',
-  logPath: '/demo/padvibe.log', learning: false, startupError: null,
+  logPath: '/demo/padvibe.log', learning: false,
+  startupError: urlSplash === 'fatal' ? 'This database was created by a newer version of PadVibe (schema 9). Install the latest PadVibe to open it.' : null,
 };
+if (urlSplash === '1') snap.engine = { status: 'starting', message: 'Opening Scarlett 2i2…', sampleRate: null, deviceName: null };
+if (urlSplash === 'error') snap.engine = { status: 'error', message: 'No audio device found', sampleRate: null, deviceName: null };
 const cur = () => snap.banks[snap.activeBank].pads;
 const play = (p: PadView, pos: number) => Object.assign(p, { state: 'playing', positionSeconds: pos });
 play(banks[0].pads[1], 0.46 * dur('1:30'));
@@ -115,6 +122,28 @@ function startLearn(t: { target: 'pad' | 'fader'; id: number }) {
   }, 1200);
 }
 
+const SETTING_KEYS = ['themeMode', 'gridColumns', 'remoteEndpointUrl', 'bufferFrames'];
+function setSetting(key: string, value: string) {
+  if (!SETTING_KEYS.includes(key)) throw new Error(`Unknown setting: ${key}`);
+  const s = snap.settings as unknown as Record<string, unknown>;
+  if (key === 'remoteEndpointUrl') {
+    if (value !== '' && !/^https?:\/\/[^/?#\s]/i.test(value)) throw new Error('The webhook URL must start with http:// or https://');
+    s[key] = value;
+  } else s[key] = key === 'themeMode' ? value : Number(value);
+}
+
+// The engine takes a moment to open the device again after a restart or a device change.
+let engineTimer: ReturnType<typeof setTimeout> | undefined;
+function restartEngine() {
+  clearTimeout(engineTimer);
+  const device = snap.audioDevices.find((d) => d.isSelected)?.name ?? null;
+  snap.engine = { status: 'starting', message: device ? `Opening ${device}…` : null, sampleRate: null, deviceName: null };
+  engineTimer = setTimeout(() => {
+    snap.engine = { status: 'ready', message: null, sampleRate: 48000, deviceName: device };
+    void pushState();
+  }, urlSplash === '1' ? 3000 : 900);
+}
+
 const handlers: Record<string, (a: any) => unknown> = {
   get_state: () => structuredClone(snap),
   get_waveform: ({ path }) => peaks(path),
@@ -152,6 +181,28 @@ const handlers: Record<string, (a: any) => unknown> = {
     snap.banks.forEach((b) => b.pads.forEach((p) => p.faderId === id && (p.faderId = null)));
   },
   set_fader_midi: ({ id, cc }) => { snap.faders.find((f) => f.id === id)!.midiCc = cc; },
+  set_setting: ({ key, value }) => {
+    setSetting(key, value);
+    if (key === 'bufferFrames') restartEngine();
+  },
+  select_audio_device: ({ name }) => {
+    snap.audioDevices.forEach((d) => (d.isSelected = d.name === name));
+    snap.settings.selectedAudioDeviceName = name;
+    restartEngine();
+  },
+  refresh_audio_devices: () => undefined,
+  refresh_midi_devices: () => undefined,
+  midi_connect: ({ name }) => {
+    snap.midiDevices.forEach((d) => (d.connected = d.name === name));
+    snap.settings.midiDeviceName = name;
+  },
+  midi_disconnect: () => {
+    snap.midiDevices.forEach((d) => (d.connected = false));
+    snap.settings.midiDeviceName = null;
+  },
+  restart_engine: restartEngine,
+  // The popup is a separate demo instance, so it shows 00:00: only the real app shares one engine.
+  open_timer_window: () => { window.open('?window=timer', 'padvibe-timer', 'popup,width=260,height=56'); },
   start_learn: ({ target }) => startLearn(target),
   cancel_learn: () => { clearTimeout(learnTimer); snap.learning = false; },
   update_fader_volume: ({ idx, volume }) => { snap.faders[idx].volume = volume; },
@@ -174,6 +225,7 @@ const handlers: Record<string, (a: any) => unknown> = {
 const quiet = new Set(['get_state', 'get_waveform', 'plugin:dialog|open', 'play_pad', 'stop_pad', 'stop_all', 'restart_pad', 'seek_pad', 'skip_pad']);
 
 export function startDemo() {
+  if (urlSplash === '1') restartEngine();
   mockIPC(
     (cmd, args) => {
       const out = handlers[cmd]?.(args ?? {});
