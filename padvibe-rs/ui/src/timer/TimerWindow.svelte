@@ -24,7 +24,7 @@
 
   function close() {
     try {
-      void getCurrentWindow().close();
+      getCurrentWindow().close().catch((e) => console.error('Could not close the timer window', e));
     } catch {
       // Not inside a Tauri window (plain browser demo): nothing to close.
     }
@@ -70,18 +70,11 @@
     color: var(--accent);
   }
   .time.warn {
-    color: #f2a33b;
+    color: var(--timer-warn);
   }
   .time.critical,
   .time.blink {
-    color: #ff6b70;
-  }
-  :global(:root[data-theme='light']) .time.warn {
-    color: var(--amber);
-  }
-  :global(:root[data-theme='light']) .time.critical,
-  :global(:root[data-theme='light']) .time.blink {
-    color: var(--red);
+    color: var(--timer-crit);
   }
   .close {
     position: absolute;

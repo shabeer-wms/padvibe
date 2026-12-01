@@ -16,6 +16,9 @@
     { name: 'HTTP API', row: 'API', port: 9696, st: $appState?.http },
     { name: 'Timer socket', row: 'Timer socket', port: 9697, st: $appState?.timerSocket },
   ]);
+  // Last error only means something in the error state; while starting, the message is progress.
+  const starting = $derived(engine?.status === 'starting' && !!engine.message);
+  const lastError = $derived(engine?.status === 'error' ? (engine.message ?? 'None') : 'None');
   const device = $derived(engine?.deviceName ?? $appState?.settings.selectedAudioDeviceName ?? 'Default output');
 </script>
 
@@ -49,8 +52,8 @@
     </div>
     <div class="s-row">
       <div class="grow">
-        <div class="title">Last error</div>
-        <div class="d-hint" dir="auto">{engine?.message ?? 'None'}</div>
+        <div class="title">{starting ? 'Status' : 'Last error'}</div>
+        <div class="d-hint" dir="auto">{starting ? engine?.message : lastError}</div>
       </div>
       <button class="d-btn small" onclick={() => act(restartEngine())}>Restart engine</button>
     </div>

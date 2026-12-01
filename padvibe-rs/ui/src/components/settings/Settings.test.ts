@@ -119,6 +119,36 @@ describe('settings dialog', () => {
     expect(tauri.lastArgs('set_setting')).toEqual({ key: 'remoteEndpointUrl', value: 'https://hooks.example.com/padvibe' });
   });
 
+  it('webhook_validation_accepts_uppercase_scheme_ipv6_host_and_trims_whitespace', () => {
+    const { tauri } = open('integrations');
+    const input = $<HTMLInputElement>('input[aria-label="Webhook URL"]');
+    const save = byText('button', 'Save') as HTMLButtonElement;
+    for (const good of ['HTTP://Example.com/x', 'HTTPS://example.com', 'http://[::1]:8080/x', '  https://hooks.example.com/p  ']) {
+      type(input, good);
+      expect(save.disabled, good).toBe(false);
+      expect(document.querySelector('.d-err'), good).toBeNull();
+    }
+    save.click();
+    expect(tauri.lastArgs('set_setting')).toEqual({ key: 'remoteEndpointUrl', value: 'https://hooks.example.com/p' });
+    for (const bad of ['http://[::1', 'http:// example.com']) {
+      type(input, bad);
+      expect(save.disabled, bad).toBe(true);
+    }
+  });
+
+  it('webhook_input_enter_that_commits_an_ime_candidate_does_not_submit', () => {
+    open('integrations');
+    const input = $<HTMLInputElement>('input[aria-label="Webhook URL"]');
+    const enter = (init: KeyboardEventInit) => {
+      const e = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init });
+      input.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    expect(enter({ keyCode: 229, isComposing: false })).toBe(true); // Safari/WebKit order: isComposing already false
+    expect(enter({ isComposing: true })).toBe(true);
+    expect(enter({ keyCode: 13 })).toBe(false); // a real Enter is left alone, so the form submits
+  });
+
   it('webhook_empty_url_disables_the_webhook', () => {
     const { tauri } = open('integrations', { settings: { ...snap().settings, remoteEndpointUrl: 'http://x.test/h' } });
     const input = $<HTMLInputElement>('input[aria-label="Webhook URL"]');
@@ -166,6 +196,11 @@ describe('settings dialog', () => {
     expect(tauri.calls.some((c) => c.cmd === 'refresh_midi_devices')).toBe(true);
   });
 
+  it('midi_lists_two_ports_with_the_same_name', () => {
+    open('midi', { midiDevices: [{ name: 'USB MIDI', connected: false }, { name: 'USB MIDI', connected: true }] });
+    expect(document.querySelectorAll('.s-row')).toHaveLength(2);
+  });
+
   it('diagnostics_shows_pills_device_error_restart_and_log_path', async () => {
     const { tauri } = open('diagnostics', {
       engine: { status: 'error', message: 'Device unplugged', sampleRate: 44100, deviceName: 'Scarlett' },
@@ -183,6 +218,20 @@ describe('settings dialog', () => {
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith('/logs/padvibe_1.log'));
   });
 
+  it('diagnostics_last_error_shows_the_message_only_when_the_engine_is_in_error', () => {
+    open('diagnostics', { engine: { status: 'ready', message: 'stale old failure', sampleRate: 48000, deviceName: 'Scarlett' } });
+    expect(document.body.textContent).not.toContain('stale old failure');
+    expect(document.body.textContent).toContain('Last error');
+  });
+
+  it('diagnostics_shows_the_starting_message_under_a_status_label', () => {
+    open('diagnostics', { engine: { status: 'starting', message: 'Opening Scarlett…', sampleRate: null, deviceName: null } });
+    const titles = [...document.querySelectorAll('.title')].map((t) => t.textContent?.trim());
+    expect(titles).toContain('Status');
+    expect(titles).not.toContain('Last error');
+    expect(document.body.textContent).toContain('Opening Scarlett…');
+  });
+
   it('diagnostics_shows_port_in_use_row', () => {
     open('diagnostics', {
       http: { kind: 'unavailable', reason: 'port in use' },
@@ -197,6 +246,51 @@ describe('settings dialog', () => {
     open('diagnostics');
     expect(document.querySelector('[data-row]')).toBeNull();
     expect(document.body.textContent).toContain(':9696');
+  });
+});
+
+describe('clipboard fallback inside the dialog', () => {
+  const noAsyncClipboard = () =>
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: vi.fn().mockRejectedValue(new Error('denied')) }, configurable: true });
+  afterEach(() => {
+    delete (document as { execCommand?: unknown }).execCommand;
+  });
+
+  it('textarea_is_appended_inside_the_open_dialog_and_focus_returns_to_the_copy_button', async () => {
+    open('integrations');
+    noAsyncClipboard();
+    let host: Element | null | undefined;
+    let focusedDuringCopy: Element | null = null;
+    document.execCommand = vi.fn(() => {
+      const ta = document.querySelector('textarea')!;
+      host = ta.closest('[role="dialog"]');
+      focusedDuringCopy = document.activeElement;
+      return true;
+    });
+    const copy = byText('button', 'Copy');
+    copy.focus();
+    copy.click();
+    await vi.waitFor(() => expect(get(notices).map((n) => n.text)).toContain('Copied'));
+    expect(document.execCommand).toHaveBeenCalledWith('copy');
+    expect(host).toBe($('[role="dialog"]'));
+    expect(focusedDuringCopy).not.toBe(copy);
+    expect(document.querySelector('textarea')).toBeNull();
+    expect(document.activeElement).toBe(copy);
+  });
+
+  it('copy_failure_shows_a_toast_when_execCommand_refuses_or_throws', async () => {
+    open('integrations');
+    noAsyncClipboard();
+    document.execCommand = vi.fn(() => false);
+    byText('button', 'Copy').click();
+    await vi.waitFor(() => expect(get(notices).map((n) => n.text)).toContain('Could not copy'));
+    notices.set([]);
+    document.execCommand = vi.fn(() => {
+      throw new Error('nope');
+    });
+    byText('button', 'Copy').click();
+    await vi.waitFor(() => expect(get(notices).map((n) => n.text)).toContain('Could not copy'));
+    expect(document.querySelector('textarea')).toBeNull();
   });
 });
 
@@ -244,6 +338,24 @@ describe('splash and startup error', () => {
     byText('button', 'Open settings').click();
     flushSync();
     expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+  });
+
+  it('pad_keys_and_space_do_nothing_under_the_splash_or_a_startup_error', () => {
+    const shortcutPad = pad({ keyboardShortcut: 'Q', state: 'stopped' });
+    const banks = [{ id: 'b1', name: 'Main', pads: [shortcutPad] }];
+    const t = app(snap({ banks, engine: { status: 'starting', message: null, sampleRate: null, deviceName: null } }));
+    const press = (key: string) => window.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    press(' ');
+    press('q');
+    state.set(snap({ banks, startupError: 'This database was created by a newer version of PadVibe.' }));
+    flushSync();
+    press(' ');
+    press('q');
+    expect(t.calls.some((c) => c.cmd === 'stop_all' || c.cmd === 'play_pad')).toBe(false);
+    state.set(snap({ banks }));
+    flushSync();
+    press('q');
+    expect(t.lastArgs('play_pad')).toEqual({ i: 0 });
   });
 
   it('splash_component_alone_renders_without_a_snapshot', () => {

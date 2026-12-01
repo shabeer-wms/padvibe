@@ -18,6 +18,8 @@
   --green-soft: rgba(61, 220, 132, 0.12);
   --red: #d13438;
   --amber: #f2b93b;
+  --timer-warn: #f2a33b;
+  --timer-crit: #ff6b70;
   --track: #2a2d33;
   --thumb: #2a2d33;
   --meter-off: #1a1c20;
@@ -51,6 +53,8 @@
   --green-soft: rgba(15, 157, 88, 0.12);
   --red: #c62828;
   --amber: #a35f00;
+  --timer-warn: #8a5200;
+  --timer-crit: #b3261e;
   --track: #e3e6ea;
   --thumb: #ffffff;
   --meter-off: #eef0f3;
@@ -84,6 +88,8 @@
     --green-soft: rgba(15, 157, 88, 0.12);
     --red: #c62828;
     --amber: #a35f00;
+    --timer-warn: #8a5200;
+    --timer-crit: #b3261e;
     --track: #e3e6ea;
     --thumb: #ffffff;
     --meter-off: #eef0f3;

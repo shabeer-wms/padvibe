@@ -14,7 +14,7 @@
 </script>
 
 <div class="splash">
-  <svg width="64" height="64" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="7" fill="var(--accent-solid)" /><rect x="5.5" y="5.5" width="5.5" height="5.5" rx="1.6" fill="white" /><rect x="13" y="5.5" width="5.5" height="5.5" rx="1.6" fill="white" opacity="0.5" /><rect x="5.5" y="13" width="5.5" height="5.5" rx="1.6" fill="white" opacity="0.5" /><rect x="13" y="13" width="5.5" height="5.5" rx="1.6" fill="white" /></svg>
+  <svg width="64" height="64" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="7" fill="var(--accent-solid)" /><rect x="5.5" y="5.5" width="5.5" height="5.5" rx="1.6" fill="var(--on-solid)" /><rect x="13" y="5.5" width="5.5" height="5.5" rx="1.6" fill="var(--on-solid)" opacity="0.5" /><rect x="5.5" y="13" width="5.5" height="5.5" rx="1.6" fill="var(--on-solid)" opacity="0.5" /><rect x="13" y="13" width="5.5" height="5.5" rx="1.6" fill="var(--on-solid)" /></svg>
   <h1>PadVibe</h1>
   <p class="tag">Professional Audio Bus Engine</p>
 

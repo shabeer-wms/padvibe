@@ -90,4 +90,23 @@ describe('timer window', () => {
     document.querySelector<HTMLElement>('button[aria-label="Close timer"]')!.click();
     await vi.waitFor(() => expect(t.calls.some((c) => c.cmd === 'plugin:window|close')).toBe(true));
   });
+
+  it('the_blink_interval_stops_when_the_window_unmounts', () => {
+    show(snap({ urgency: 'blink', formattedRemaining: '00:04' }));
+    expect(vi.getTimerCount()).toBe(1);
+    unmount(comp!);
+    comp = undefined;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a_failing_window_close_is_logged_not_an_unhandled_rejection', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockTauri({ 'plugin:window|close': () => { throw new Error('denied'); } });
+    mockWindows('timer');
+    comp = mount(TimerWindow, { target: document.body });
+    flushSync();
+    document.querySelector<HTMLElement>('button[aria-label="Close timer"]')!.click();
+    await vi.waitFor(() => expect(err).toHaveBeenCalled());
+    err.mockRestore();
+  });
 });

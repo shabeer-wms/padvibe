@@ -15,7 +15,7 @@
     <div class="s-card s-empty">No MIDI devices found. Plug one in and press Refresh.</div>
   {:else}
     <div class="s-card">
-      {#each devices as d (d.name)}
+      {#each devices as d, i (`${d.name}#${i}`)}
         <div class="s-row tight">
           <span class="s-dot" class:off={!d.connected}></span>
           <span class="grow" dir="auto">{d.name}</span>

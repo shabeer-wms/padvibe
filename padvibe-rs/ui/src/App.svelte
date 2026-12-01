@@ -23,6 +23,7 @@
   const splash = $derived(!!$appState?.startupError || !booted);
 
   function onkeydown(e: KeyboardEvent) {
+    if (splash) return; // start-up and fatal-error screens are blocking: no pad keys or Space
     const t = e.target as HTMLElement | null;
     const editing = isTypingTarget(t) || (dialogHost.mounted && $dialog !== null);
     if (e.key === 'Escape' && mixerOpen && !editing) {
