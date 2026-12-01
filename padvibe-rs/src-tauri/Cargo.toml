@@ -23,7 +23,14 @@ tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-t
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "json"] }
+symphonia = { version = "=0.6.1", default-features = false, features = ["mp3", "wav", "ogg", "vorbis", "flac", "pcm"] }
+rubato = "=5.1.0"
+rtrb = "=0.4.1"
+crossbeam-channel = "=0.5.17"
+audioadapter-buffers = "=5.2.0"
+cpal = "=0.18.2"
 
 [dev-dependencies]
 tempfile = "=3.27.0"
+hound = "=3.5.1"
 tokio = { version = "=1.54.1", features = ["test-util", "io-util"] }
