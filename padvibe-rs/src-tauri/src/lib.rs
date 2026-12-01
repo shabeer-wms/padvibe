@@ -1,4 +1,7 @@
 pub mod api;
+pub mod clock;
+pub mod controller;
+pub mod snapshot;
 pub mod logging;
 pub mod midi;
 pub mod model;
