@@ -169,7 +169,7 @@ fn legacy_pads_json_imported_only_when_empty() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].pads[0].name, "Snare");
     assert!(groups[0].pads[0].is_looping);
-    assert_eq!(groups[0].pads[0].volume, 0.25);
+    assert!((groups[0].pads[0].volume - 0.6299605249474366).abs() < 1e-9); // 0.25 linear -> position
     assert_eq!(groups[0].pads[0].device_id, None);
     assert_eq!(groups[0].pads[1].name, "Pad");
     let s = storage.load_settings().unwrap();
@@ -198,6 +198,19 @@ fn legacy_pads_json_imported_only_when_empty() {
     fs::write(dir.path().join("pads.json"), "{ not json").unwrap();
     let (storage, _) = Storage::open(dir.path()).unwrap();
     assert!(storage.load_groups().unwrap().is_empty());
+}
+
+#[test]
+fn legacy_pads_json_unity_and_silence_keep_their_positions() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("pads.json"),
+        r#"{"pads":[{"name":"Full","volume":1.0},{"name":"Mute","volume":0.0},{"name":"Hot","volume":3.0},{"name":"Neg","volume":-1.0},{"name":"Default"}]}"#,
+    )
+    .unwrap();
+    let (storage, _) = Storage::open(dir.path()).unwrap();
+    let vols: Vec<f64> = storage.load_groups().unwrap()[0].pads.iter().map(|p| p.volume).collect();
+    assert_eq!(vols, [1.0, 0.0, 1.0, 0.0, 1.0]);
 }
 
 #[cfg(unix)]
@@ -281,6 +294,7 @@ fn second_open_does_not_convert_again() {
     };
     let (first, _) = Storage::open(dir.path()).unwrap();
     let after_first = volumes(&first);
+    assert!((first.load_groups().unwrap()[1].pads[0].volume - 0.5).abs() < 1e-9); // Rain 0.125 -> 0.5
     drop(first);
     let (second, report) = Storage::open(dir.path()).unwrap();
     assert_eq!(report.migrated_from, None);

@@ -121,14 +121,16 @@ fn insert_group(tx: &Transaction, position: usize, group: &PadGroup) -> rusqlite
 }
 
 fn insert_pad(tx: &Transaction, group_id: &str, idx: usize, p: &Pad) -> rusqlite::Result<()> {
-    // Legacy device ids are from the old audio backend; never carry them over.
+    // Legacy device ids are from the old audio backend; never carry them over. pads.json volumes
+    // are 1.x linear gains, so convert to a fader position (only this import path uses insert_pad).
+    let volume = if p.volume.is_finite() { p.volume.cbrt().clamp(0.0, 1.0) } else { 0.0 };
     tx.execute(
         "INSERT INTO pads (group_id, idx, name, color, path, is_looping, keyboard_shortcut, midi_note,
                            volume, is_background, fader_id, filter_type, filter_frequency)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             group_id, idx as i64, p.name, p.color, p.path, p.is_looping, p.keyboard_shortcut, p.midi_note,
-            p.volume, p.is_background, p.fader_id, p.filter_type.as_db(), p.filter_frequency
+            volume, p.is_background, p.fader_id, p.filter_type.as_db(), p.filter_frequency
         ],
     )?;
     Ok(())
