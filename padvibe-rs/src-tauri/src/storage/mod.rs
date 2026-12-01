@@ -1,3 +1,4 @@
+pub mod library;
 mod migrate;
 
 use crate::model::{Fader, FilterType, Pad, PadGroup, Settings, ThemeMode};
