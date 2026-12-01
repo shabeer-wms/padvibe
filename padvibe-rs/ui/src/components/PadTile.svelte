@@ -14,7 +14,7 @@
   import { isComposing } from '../lib/keyboard';
   import { pushNotice, state as appState } from '../lib/stores';
   import { padHue } from '../lib/theme';
-  import { transportLayout } from '../lib/transportLayout';
+  import { BTN, GAP, GLYPH_W, PAD_X, transportLayout } from '../lib/transportLayout';
   import type { PadView } from '../lib/types';
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import SeekBar from './SeekBar.svelte';
@@ -41,15 +41,18 @@
   const progress = $derived(
     active && pad.durationSeconds > 0 ? Math.min(1, pad.positionSeconds / pad.durationSeconds) : 0,
   );
-  // The transport is never hover-only while the pad is playing or paused.
-  const layout = $derived(transportLayout(width, pad.state, hover || focused));
-  const timeText = $derived(
-    layout.time === 'both'
-      ? `${formatTime(pad.positionSeconds)} / ${formatTime(pad.durationSeconds)}`
-      : layout.time === 'position'
-        ? formatTime(pad.positionSeconds)
-        : formatTime(pad.durationSeconds),
+  // The transport is never hover-only while the pad is playing or paused. The label comes from the
+  // layout, which budgets its width against the very strings drawn.
+  const layout = $derived(
+    transportLayout({
+      width,
+      state: pad.state,
+      hovered: hover || focused,
+      positionText: formatTime(pad.positionSeconds),
+      totalText: formatTime(pad.durationSeconds),
+    }),
   );
+  const timeText = $derived(layout.label);
   // The total is always reachable, also when the label only has room for the position.
   const timeTitle = $derived(
     empty ? undefined : `${formatTime(active ? pad.positionSeconds : 0)} of ${formatTime(pad.durationSeconds)}`,
@@ -179,6 +182,9 @@
   class="tile {pad.state}"
   data-pad={index}
   style:--h={padHue(pad.color ?? index)}
+  style:--pad-x="{PAD_X}px"
+  style:--gap="{GAP}px"
+  style:--btn="{BTN}px"
   bind:clientWidth={width}
   onmouseenter={() => (hover = true)}
   onmouseleave={() => (hover = false)}
@@ -236,11 +242,12 @@
       </div>
     {/if}
 
-    <div class="bottom">
+    <!-- invisible until the tile has been measured: the layout of width 0 is a guess -->
+    <div class="bottom" class:unmeasured={width === 0}>
       {#if pad.state === 'playing'}
-        <svg class="glyph pause" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1" /><rect x="14" y="5" width="4" height="14" rx="1" /></svg>
+        <svg class="glyph pause" width={GLYPH_W} height={GLYPH_W} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1" /><rect x="14" y="5" width="4" height="14" rx="1" /></svg>
       {:else if !empty}
-        <svg class="glyph play" class:pulse={pad.state === 'starting'} width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15l12-7.5z" /></svg>
+        <svg class="glyph play" class:pulse={pad.state === 'starting'} width={GLYPH_W} height={GLYPH_W} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15l12-7.5z" /></svg>
       {/if}
       {#if !empty}<span class="time">{timeText}</span>{/if}
       <span class="spacer"></span>
@@ -328,7 +335,7 @@
     position: absolute;
     inset: 0;
     /* the bottom 16 px belong to the seek bar's hit area */
-    padding: 11px 11px 16px;
+    padding: 11px var(--pad-x) 16px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -402,9 +409,15 @@
   .bottom {
     display: flex;
     align-items: center;
-    gap: 6px;
-    height: 24px;
+    gap: var(--gap);
+    height: var(--btn);
     color: var(--sec);
+  }
+  .bottom.unmeasured {
+    visibility: hidden;
+  }
+  .glyph {
+    flex: none;
   }
   .playing .glyph,
   .playing .time {

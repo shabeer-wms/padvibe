@@ -45,8 +45,8 @@
     pointer-events: auto;
   }
   button {
-    width: 24px;
-    height: 24px;
+    width: var(--btn, 24px);
+    height: var(--btn, 24px);
     padding: 0;
     display: flex;
     align-items: center;
