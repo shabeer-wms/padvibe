@@ -226,6 +226,15 @@ const quiet = new Set(['get_state', 'get_waveform', 'plugin:dialog|open', 'play_
 
 export function startDemo() {
   if (urlSplash === '1') restartEngine();
+  // Test hook for the Playwright specs (e2e/): replaces parts of the snapshot (for instance the
+  // banks and faders with a fixture of names in several scripts) and re-publishes it through the
+  // normal state event. Only the demo defines it; inside Tauri this file is never loaded.
+  (window as unknown as { __padvibeDemo: unknown }).__padvibeDemo = {
+    setState(partial: Partial<StateSnapshot>) {
+      Object.assign(snap, structuredClone(partial));
+      return pushState();
+    },
+  };
   mockIPC(
     (cmd, args) => {
       const out = handlers[cmd]?.(args ?? {});

@@ -234,5 +234,6 @@
 
 :root {
   --font-sans: Inter, 'Noto Sans Malayalam', 'Noto Sans Devanagari', 'Noto Sans Arabic', system-ui, 'Noto Color Emoji', sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  /* file names are shown in the mono face too, so it needs the script fallbacks as well */
+  --font-mono: 'JetBrains Mono', ui-monospace, 'Noto Sans Malayalam', 'Noto Sans Devanagari', 'Noto Sans Arabic', 'Noto Color Emoji', monospace;
 }

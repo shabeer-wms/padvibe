@@ -44,8 +44,10 @@
   const compact = $derived(width > 0 && width < COMPACT_BELOW);
   const showExtras = $derived(!empty && !renaming && !compact && (hover || focused));
 
+  // A derived string, so the effect re-runs when the path changes, not on every transport tick
+  // that hands this tile a new `pad` object (which would reset and redraw the waveform each time).
+  const path = $derived(pad.path);
   $effect(() => {
-    const path = pad.path;
     peaks = null;
     if (!path) return;
     let live = true;
