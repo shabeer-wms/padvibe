@@ -396,3 +396,181 @@ fn mix_block_does_not_allocate() {
     assert_eq!(ALLOCS.with(|n| n.get()), 0);
     assert!(v[3].finished);
 }
+
+/// Like a stream whose decoder has only produced `avail` frames so far.
+struct StarvedSource {
+    data: Vec<f32>,
+    cur: usize,
+    avail: Arc<AtomicUsize>,
+    seeks: Arc<AtomicUsize>,
+}
+
+impl Source for StarvedSource {
+    fn read(&mut self, dst: &mut [f32], frames: usize) -> usize {
+        let n = frames.min(self.avail.load(Ordering::Relaxed).min(self.data.len()) - self.cur);
+        dst[..n].copy_from_slice(&self.data[self.cur..self.cur + n]);
+        self.cur += n;
+        n
+    }
+    fn cursor_frames(&self) -> usize {
+        self.cur
+    }
+    fn seek(&mut self, frame: usize) {
+        self.seeks.fetch_add(1, Ordering::Relaxed);
+        self.cur = frame.min(self.data.len());
+    }
+    fn total_frames(&self) -> usize {
+        self.data.len()
+    }
+    fn channels(&self) -> usize {
+        1
+    }
+}
+
+fn starved(looping: bool) -> (MixVoice, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let (avail, seeks) = (Arc::new(AtomicUsize::new(4)), Arc::new(AtomicUsize::new(0)));
+    let src = StarvedSource { data: vec![0.5; 8], cur: 0, avail: avail.clone(), seeks: seeks.clone() };
+    let mut v = MixVoice::new(1, Box::new(src), params(1.0, looping, None), 48000);
+    v.fade_pos = v.fade_total;
+    (v, avail, seeks)
+}
+
+#[test]
+fn underrun_keeps_voice_and_pads_silence() {
+    for looping in [false, true] {
+        let (v, avail, seeks) = starved(looping);
+        let mut v = [v];
+        let mut out = [1.0; 6];
+        mix_block(&mut v, 1.0, &mut out, 1);
+        for s in &out[..4] {
+            close(*s, 0.5f32.tanh());
+        }
+        assert_eq!(&out[4..], &[0.0, 0.0]);
+        assert!(!v[0].finished, "underrun must not end the voice (looping={looping})");
+        assert_eq!(seeks.load(Ordering::Relaxed), 0, "underrun must not rewind (looping={looping})");
+        assert_eq!(v[0].source.cursor_frames(), 4);
+        // Fully starved: a whole silent block, still alive.
+        let mut out = [1.0; 6];
+        mix_block(&mut v, 1.0, &mut out, 1);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert!(!v[0].finished);
+        avail.store(8, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn underrun_voice_still_ends_at_the_real_end() {
+    let (v, avail, _) = starved(false);
+    let mut v = [v];
+    mix_block(&mut v, 1.0, &mut [0.0; 6], 1);
+    avail.store(8, Ordering::Relaxed);
+    let mut out = [1.0; 6];
+    mix_block(&mut v, 1.0, &mut out, 1);
+    for s in &out[..4] {
+        close(*s, 0.5f32.tanh());
+    }
+    assert_eq!(&out[4..], &[0.0, 0.0]);
+    assert!(v[0].finished);
+    // A loop at its real end wraps instead.
+    let (v, avail, seeks) = starved(true);
+    let mut v = [v];
+    avail.store(8, Ordering::Relaxed);
+    let mut out = [0.0; 12];
+    mix_block(&mut v, 1.0, &mut out, 1);
+    assert!(out.iter().all(|&s| (s - 0.5f32.tanh()).abs() < 1e-6));
+    assert_eq!(seeks.load(Ordering::Relaxed), 1);
+    assert!(!v[0].finished);
+}
+
+#[test]
+fn mixer_never_mutates_decoded_samples_with_cached_source() {
+    use padvibe_lib::audio::decode::Decoded;
+    use padvibe_lib::audio::source::CachedSource;
+    let samples: Arc<[f32]> = (0..4000).map(|i| ((i as f32) * 0.21).sin() * 0.9).collect::<Vec<_>>().into();
+    let decoded = Arc::new(Decoded { samples: samples.clone(), channels: 2, sample_rate: 48000, frames: 2000 });
+    let before = hash(&decoded.samples);
+    let p = VoiceParams {
+        volume: 0.6,
+        looping: true,
+        out_channels: Some(vec![1, 0, 2]),
+        filter_type: FilterType::HighPass,
+        filter_freq: 500.0,
+    };
+    let mut v = [MixVoice::new(1, Box::new(CachedSource::new(decoded.clone(), 48000)), p, 48000)];
+    let mut out = vec![0.0; 1700 * 3];
+    for _ in 0..4 {
+        mix_block(&mut v, 0.8, &mut out, 3);
+    }
+    v[0].set_filter(FilterType::LowPass, 3000.0, 48000);
+    v[0].seek(10);
+    mix_block(&mut v, 0.8, &mut out, 3);
+    assert_eq!(hash(&decoded.samples), before);
+    assert_eq!(hash(&samples), before);
+}
+
+#[test]
+fn set_filter_retunes_without_resetting_state_and_ignores_non_finite_cutoff() {
+    // Changing only the cutoff keeps the filter state, so a steady input barely moves. (TDF-II state
+    // is coefficient-dependent, so a small transient remains; a reset would jump by ~0.45 here.)
+    let mk = |kind, hz| {
+        let mut v = MixVoice::new(1, Box::new(VecSource::new(vec![0.5; 4000], 1)), VoiceParams {
+            volume: 1.0,
+            looping: false,
+            out_channels: None,
+            filter_type: kind,
+            filter_freq: hz,
+        }, 48000);
+        v.fade_pos = v.fade_total;
+        v
+    };
+    let mut v = [mk(FilterType::LowPass, 1000.0)];
+    let mut out = [0.0; 2000];
+    mix_block(&mut v, 1.0, &mut out, 1);
+    let settled = out[1999];
+    assert!((settled - 0.5f32.tanh()).abs() < 1e-4, "{settled}");
+    v[0].set_filter(FilterType::LowPass, 2000.0, 48000);
+    let mut out = [0.0; 4];
+    mix_block(&mut v, 1.0, &mut out, 1);
+    assert!((out[0] - settled).abs() < 0.01, "click after retune: {} vs {settled}", out[0]);
+    // NaN cutoff: treated as no filter, never NaN audio.
+    let mut v = [mk(FilterType::LowPass, f32::NAN)];
+    let mut out = [0.0; 8];
+    mix_block(&mut v, 1.0, &mut out, 1);
+    assert!(out.iter().all(|s| (s - 0.5f32.tanh()).abs() < 1e-6));
+    v[0].set_filter(FilterType::HighPass, f32::INFINITY, 48000);
+    mix_block(&mut v, 1.0, &mut out, 1);
+    assert!(out.iter().all(|s| (s - 0.5f32.tanh()).abs() < 1e-6));
+}
+
+#[test]
+fn mirror_publishes_cursor_and_finished_from_mix_block() {
+    let mut v = [voice(vec![0.1; 10], 1, params(1.0, false, None))];
+    let m = v[0].mirror();
+    assert_eq!((m.cursor_frames(), m.finished(), m.seeks_applied()), (0, false, 0));
+    mix_block(&mut v, 1.0, &mut [0.0; 6], 1);
+    assert_eq!((m.cursor_frames(), m.finished()), (6, false));
+    mix_block(&mut v, 1.0, &mut [0.0; 6], 1);
+    assert_eq!((m.cursor_frames(), m.finished()), (10, true));
+    v[0].seek(3);
+    assert_eq!((m.cursor_frames(), m.finished(), m.seeks_applied()), (3, false, 1));
+    assert!(!v[0].finished);
+}
+
+#[test]
+fn fade_in_waits_for_the_first_real_samples_after_an_underrun() {
+    // 1 kHz: a 10-frame fade. The stream has nothing yet, so the first block is silent and the
+    // fade must still start from zero when audio arrives (no click).
+    let avail = Arc::new(AtomicUsize::new(0));
+    let src = StarvedSource { data: vec![0.5; 40], cur: 0, avail: avail.clone(), seeks: Default::default() };
+    let mut v = [MixVoice::new(1, Box::new(src), params(1.0, false, None), 1000)];
+    let mut out = [1.0; 20];
+    mix_block(&mut v, 1.0, &mut out, 1);
+    assert!(out.iter().all(|&s| s == 0.0));
+    assert_eq!(v[0].fade_pos, 0);
+    avail.store(40, Ordering::Relaxed);
+    let mut out = [0.0; 20];
+    mix_block(&mut v, 1.0, &mut out, 1);
+    for (i, s) in out.iter().enumerate() {
+        close(*s, (0.5 * i.min(10) as f32 / 10.0).tanh());
+    }
+}

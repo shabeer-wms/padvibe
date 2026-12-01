@@ -42,6 +42,12 @@ impl Filter {
         f
     }
 
+    /// New coefficients, same state (no click on a cutoff change). Switching to `None` clears it.
+    pub fn retune(&mut self, kind: FilterType, cutoff_hz: f32, sample_rate: f32) {
+        let (z1, z2) = if kind == FilterType::None { (0.0, 0.0) } else { (self.z1, self.z2) };
+        *self = Filter { z1, z2, ..Filter::new(kind, cutoff_hz, sample_rate) };
+    }
+
     pub fn is_none(&self) -> bool {
         self.kind == FilterType::None
     }
