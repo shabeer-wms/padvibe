@@ -1,0 +1,76 @@
+// One typed wrapper per Tauri command. Arguments are camelCase (Tauri maps them
+// to the snake_case Rust parameters). `i` is a pad index in the active bank.
+import { invoke } from '@tauri-apps/api/core';
+import type { FilterType, LearnTarget, StateSnapshot } from './types';
+
+export const getState = () => invoke<StateSnapshot>('get_state');
+
+// Transport and pads
+export const playPad = (i: number) => invoke<void>('play_pad', { i });
+export const stopPad = (i: number) => invoke<void>('stop_pad', { i });
+export const stopAll = () => invoke<void>('stop_all');
+export const seekPad = (i: number, fraction: number) => invoke<void>('seek_pad', { i, fraction });
+export const skipPad = (i: number, seconds: number) => invoke<void>('skip_pad', { i, seconds });
+export const restartPad = (i: number) => invoke<void>('restart_pad', { i });
+export const assignFile = (i: number, path: string) => invoke<void>('assign_file', { i, path });
+export const clearPad = (i: number) => invoke<void>('clear_pad', { i });
+export const renamePad = (i: number, name: string) => invoke<void>('rename_pad', { i, name });
+
+// Pad settings
+export const setPadLooping = (i: number, on: boolean) => invoke<void>('set_pad_looping', { i, on });
+export const setPadBackground = (i: number, on: boolean) =>
+  invoke<void>('set_pad_background', { i, on });
+/** Rejects when the key is already used by another pad in the current bank. */
+export const setPadShortcut = (i: number, key: string | null) =>
+  invoke<void>('set_pad_shortcut', { i, key });
+/** `id` is a MIDI Trigger ID (see the spec's encoding), null clears it. */
+export const setPadMidi = (i: number, id: number | null) => invoke<void>('set_pad_midi', { i, id });
+/** `device` null follows the global device; `channels` null means stereo 1+2. */
+export const setPadOutput = (i: number, device: string | null, channels: number[] | null) =>
+  invoke<void>('set_pad_output', { i, device, channels });
+export const setPadFilter = (i: number, filterType: FilterType, hz: number) =>
+  invoke<void>('set_pad_filter', { i, filterType, hz });
+export const assignPadFader = (i: number, fader: string | null) =>
+  invoke<void>('assign_pad_fader', { i, fader });
+
+// Volumes (0..1). `idx` is the fader's index in `faders`.
+export const updatePadVolume = (i: number, volume: number) =>
+  invoke<void>('update_pad_volume', { i, volume });
+export const updateFaderVolume = (idx: number, volume: number) =>
+  invoke<void>('update_fader_volume', { idx, volume });
+export const updateMasterVolume = (volume: number) =>
+  invoke<void>('update_master_volume', { volume });
+
+// Faders: `id` is the fader id from `FaderView`.
+/** Resolves with the new fader's id. */
+export const addFader = (name: string) => invoke<string>('add_fader', { name });
+export const renameFader = (id: string, name: string) => invoke<void>('rename_fader', { id, name });
+export const deleteFader = (id: string) => invoke<void>('delete_fader', { id });
+export const setFaderMidi = (id: string, cc: number | null) =>
+  invoke<void>('set_fader_midi', { id, cc });
+
+// Banks (tabs). Switching stops all audio.
+export const switchTab = (i: number) => invoke<void>('switch_tab', { i });
+export const addBank = (name: string) => invoke<void>('add_bank', { name });
+export const renameBank = (i: number, name: string) => invoke<void>('rename_bank', { i, name });
+/** Rejects for the last remaining bank. */
+export const deleteBank = (i: number) => invoke<void>('delete_bank', { i });
+
+// Devices and MIDI
+export const selectAudioDevice = (name: string | null) =>
+  invoke<void>('select_audio_device', { name });
+export const refreshAudioDevices = () => invoke<void>('refresh_audio_devices');
+export const refreshMidiDevices = () => invoke<void>('refresh_midi_devices');
+export const midiConnect = (name: string) => invoke<void>('midi_connect', { name });
+export const midiDisconnect = () => invoke<void>('midi_disconnect');
+export const startLearn = (target: LearnTarget) => invoke<void>('start_learn', { target });
+export const cancelLearn = () => invoke<void>('cancel_learn');
+
+// App
+/** Settings are stored as strings; non-strings are stringified here. */
+export const setSetting = (key: string, value: string | number | boolean) =>
+  invoke<void>('set_setting', { key, value: String(value) });
+/** Peaks normalized to 0..1. */
+export const getWaveform = (path: string) => invoke<number[]>('get_waveform', { path });
+export const openTimerWindow = () => invoke<void>('open_timer_window');
+export const restartEngine = () => invoke<void>('restart_engine');

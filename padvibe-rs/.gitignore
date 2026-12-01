@@ -2,3 +2,5 @@ node_modules
 ui/dist
 src-tauri/target
 src-tauri/gen
+ui/test-results
+ui/playwright-report

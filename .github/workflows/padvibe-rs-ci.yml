@@ -43,6 +43,14 @@ jobs:
           npm run build
           npm test
 
+      # Script rendering and layout in Chromium and WebKit (the engine family of WKWebView and WebKitGTK).
+      - name: UI end-to-end tests
+        if: matrix.os == 'ubuntu-22.04'
+        working-directory: padvibe-rs/ui
+        run: |
+          npx playwright install --with-deps chromium webkit
+          npm run e2e
+
       - name: Rust tests
         working-directory: padvibe-rs/src-tauri
         run: cargo test
