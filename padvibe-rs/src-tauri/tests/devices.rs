@@ -28,6 +28,8 @@ struct Faulty {
     /// Opens left to fail per device (`ALWAYS`: every one).
     fails: Mutex<HashMap<String, usize>>,
     hang_open: Mutex<HashMap<String, Receiver<()>>>,
+    /// Like `hang_open`, but once released the open goes on and succeeds (a late open).
+    hang_open_ok: Mutex<HashMap<String, Receiver<()>>>,
     hang_close: Mutex<HashMap<String, Receiver<()>>>,
     /// The live sink's "device lost" flag per device.
     lost: Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -36,6 +38,9 @@ struct Faulty {
     opens: Mutex<Vec<(String, Option<u16>, Instant)>>,
     rebuilds: AtomicUsize,
     lists: AtomicUsize,
+    /// Streams opened successfully, and how many of them are still open.
+    opened: AtomicUsize,
+    live: Arc<AtomicUsize>,
 }
 
 impl Faulty {
@@ -53,6 +58,13 @@ impl Faulty {
     fn hang_opens(&self, name: &str) -> Sender<()> {
         let (tx, rx) = bounded(0);
         lock(&self.hang_open).insert(name.into(), rx);
+        tx
+    }
+
+    /// Opens of `name` block until the returned sender is dropped, then succeed.
+    fn hang_opens_then_succeed(&self, name: &str) -> Sender<()> {
+        let (tx, rx) = bounded(0);
+        lock(&self.hang_open_ok).insert(name.into(), rx);
         tx
     }
 
@@ -110,6 +122,10 @@ impl SinkFactory for Faulty {
             let _ = gate.recv();
             return Err(SinkError::Open("released".into()));
         }
+        let late = lock(&self.hang_open_ok).get(name).cloned();
+        if let Some(gate) = late {
+            let _ = gate.recv();
+        }
         if let Some(n) = lock(&self.fails).get_mut(name).filter(|n| **n > 0) {
             if *n != ALWAYS {
                 *n -= 1;
@@ -123,7 +139,9 @@ impl SinkFactory for Faulty {
         lock(&self.lost).insert(name.into(), lost.clone());
         lock(&self.nulls).insert(name.into(), null);
         let hang = lock(&self.hang_close).get(name).cloned();
-        Ok(Box::new(FaultySink { inner: Some(inner), lost, hang }))
+        self.opened.fetch_add(1, SeqCst);
+        self.live.fetch_add(1, SeqCst);
+        Ok(Box::new(FaultySink { inner: Some(inner), lost, hang, live: self.live.clone() }))
     }
 }
 
@@ -131,6 +149,7 @@ struct FaultySink {
     inner: Option<Box<dyn OutputSink>>,
     lost: Arc<AtomicBool>,
     hang: Option<Receiver<()>>,
+    live: Arc<AtomicUsize>,
 }
 
 impl OutputSink for FaultySink {
@@ -153,6 +172,7 @@ impl Drop for FaultySink {
         if let Some(gate) = &self.hang {
             let _ = gate.recv();
         }
+        self.live.fetch_sub(1, SeqCst);
     }
 }
 
@@ -237,6 +257,15 @@ impl Rig {
             }
         }
         other
+    }
+
+    /// Polls (up to 2 s) until `ok` holds.
+    fn wait_for(&self, what: &str, ok: impl Fn() -> bool) {
+        let end = Instant::now() + TIMEOUT;
+        while !ok() {
+            assert!(Instant::now() < end, "{what}: not within 2 s");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn wait_devices(&self, ok: impl Fn(&[DeviceInfo]) -> bool) -> Vec<DeviceInfo> {
@@ -645,4 +674,321 @@ fn select_device_routes_new_voices_and_old_ones_keep_playing() {
     r.h.select_device(None);
     let d = r.h.play(req(&p));
     r.started_on(d, "A");
+}
+
+#[test]
+fn device_sort_ignores_case_and_breaks_ties_by_name() {
+    let raw = vec![info("b", "X"), info("Alpha", "X"), info("a", "X"), info("B", "X"), info("zeta", "X"), info("Zed", "X")];
+    assert_eq!(names(&number_devices(raw)), [(0, "a"), (1, "Alpha"), (2, "B"), (3, "b"), (4, "Zed"), (5, "zeta")]);
+    // Names differing only by case are still two devices; exact repeats collapse.
+    let raw = vec![info("Dock", "X"), info("dock", "X"), info("Dock", "Y")];
+    assert_eq!(names(&number_devices(raw)), [(0, "Dock"), (1, "dock")]);
+}
+
+// ---- Fallback streams ----
+
+/// A play to a device the system does not have lands on the default device (2 channels), after the
+/// retry and one host rebuild.
+#[test]
+fn unknown_device_name_plays_on_the_default_device() {
+    let r = rig(&[("Main", 48000, 4)]);
+    let p = r.wav("a.wav", 48000, 48000);
+    let id = r.play_on(&p, Some("Nope"));
+    r.started_on(id, "Main");
+    assert_eq!(r.f.opens_of("Nope").len(), 2, "tried, retried");
+    assert_eq!(r.f.rebuilds.load(SeqCst), 1);
+    assert_eq!(r.f.opens_of("Main").iter().map(|o| o.0).collect::<Vec<_>>(), [Some(2)]);
+}
+
+#[test]
+fn fallback_failing_too_reports_play_failed() {
+    let r = rig(&[("Main", 48000, 2)]);
+    let p = r.wav("a.wav", 48000, 48000);
+    r.f.fail_opens("Main", ALWAYS);
+    r.play_on(&p, Some("Nope"));
+    match r.next_quiet(|| {}) {
+        EngineEvent::PlayFailed { path, reason } => {
+            assert_eq!(path, p);
+            assert!(reason.starts_with("cannot open output device"), "{reason}");
+        }
+        e => panic!("{e:?}"),
+    }
+    assert!(r.h.snapshot().voices.is_empty());
+}
+
+/// B is missing at the first play, so its play lands on the default device through a fallback
+/// stream stored under B. Once B shows up in the list and the fallback carries no voice, the
+/// fallback is closed and the next play opens B itself.
+#[test]
+fn idle_fallback_is_replaced_by_the_real_device_when_it_returns() {
+    let r = rig(&[("Main", 48000, 2)]);
+    let p = r.wav("a.wav", 48000, 48000);
+    let first = r.play_on(&p, Some("B"));
+    r.started_on(first, "Main"); // the fallback stream
+    r.h.stop_path(&p);
+    assert!(matches!(r.next_quiet(|| {}), EngineEvent::VoiceFinished { voice, .. } if voice == first));
+    assert!(!r.f.pump("Main", 16).is_empty(), "the fallback stream is open");
+    r.f.plug("B", 48000, 2);
+    r.h.refresh_devices();
+    r.wait_for("the idle fallback is closed", || r.f.pump("Main", 16).is_empty());
+    let second = r.play_on(&p, Some("B"));
+    r.started_on(second, "B");
+    assert!(r.f.pump("B", 16).len() == 32);
+}
+
+#[test]
+fn busy_fallback_is_not_closed_under_live_voices() {
+    let r = rig(&[("Main", 48000, 2)]);
+    let p = r.wav("a.wav", 48000, 48000);
+    let first = r.play_on(&p, Some("B"));
+    r.started_on(first, "Main");
+    r.f.plug("B", 48000, 2);
+    r.h.refresh_devices();
+    r.wait_devices(|d| d.iter().any(|x| x.name == "B"));
+    r.barrier(); // the engine has handled that enumeration
+    assert!(!r.f.pump("Main", 16).is_empty(), "the fallback still carries the voice");
+    assert_eq!(r.h.snapshot().voices.len(), 1);
+    // Another play to B still shares the busy fallback.
+    let second = r.play_on(&p, Some("B"));
+    r.started_on(second, "Main");
+    // Once both voices are gone, the next enumeration closes it and B opens for real.
+    r.h.stop_path(&p);
+    let mut done = 0;
+    while done < 2 {
+        if let EngineEvent::VoiceFinished { .. } = r.next_quiet(|| {}) {
+            done += 1;
+        }
+    }
+    r.h.refresh_devices();
+    r.wait_for("the idle fallback is closed", || r.f.pump("Main", 16).is_empty());
+    let third = r.play_on(&p, Some("B"));
+    r.started_on(third, "B");
+}
+
+/// `select_device` retries a device whose fallback is idle and whose name is listed again.
+#[test]
+fn select_device_replaces_an_idle_fallback() {
+    let r = rig(&[("Main", 48000, 2)]);
+    let p = r.wav("a.wav", 48000, 48000);
+    r.h.select_device(Some("B".into()));
+    let first = r.h.play(req(&p));
+    r.started_on(first, "Main");
+    r.f.plug("B", 48000, 2);
+    r.h.refresh_devices();
+    r.wait_devices(|d| d.iter().any(|x| x.name == "B"));
+    r.barrier();
+    assert!(!r.f.pump("Main", 16).is_empty(), "busy: the fallback stays");
+    r.h.stop_path(&p);
+    assert!(matches!(r.next_quiet(|| {}), EngineEvent::VoiceFinished { voice, .. } if voice == first));
+    r.h.select_device(Some("B".into()));
+    r.wait_for("B opened by the selection", || !r.f.pump("B", 16).is_empty());
+    r.wait_for("the fallback closed", || r.f.pump("Main", 16).is_empty());
+    let second = r.h.play(req(&p));
+    r.started_on(second, "B");
+}
+
+// ---- Changes made while a play waits for its device ----
+
+fn open_gate_rig() -> (Rig, String, Sender<()>) {
+    let r = rig(&[("A", 48000, 2)]);
+    let p = r.wav("a.wav", 48000, 48000);
+    let release = r.f.hang_opens_then_succeed("A");
+    (r, p, release)
+}
+
+/// The last sample of a block, left channel.
+fn last_left(block: &[f32]) -> f32 {
+    block[block.len() - 2]
+}
+
+#[test]
+fn fader_loop_and_seek_changes_reach_a_play_waiting_for_its_open() {
+    let (r, p, release) = open_gate_rig();
+    let id = r.play_on(&p, Some("A"));
+    r.barrier(); // the play is queued behind the hanging open
+    r.h.set_volume(&p, 0.25);
+    r.h.set_looping(&p, true);
+    r.h.seek_path(&p, 0.5);
+    r.barrier();
+    drop(release);
+    r.started_on(id, "A");
+    let v = r.h.snapshot().voices;
+    assert_eq!(v.len(), 1);
+    assert!(v[0].looping, "loop toggled while the open was pending");
+    assert!((v[0].position_s - 0.5).abs() < 0.01, "seeked while the open was pending: {}", v[0].position_s);
+    // The voice starts at the new gain (0.25 * a 0.25 clip), not at the old one.
+    let out = r.f.pump("A", 2048);
+    assert!((last_left(&out) - (0.25f32 * 0.25).tanh()).abs() < 1e-5, "{}", last_left(&out));
+}
+
+#[test]
+fn filter_change_reaches_a_play_waiting_for_its_open() {
+    let (r, p, release) = open_gate_rig();
+    let id = r.play_on(&p, Some("A"));
+    r.barrier();
+    r.h.set_filter(&p, FilterType::HighPass, 1000.0);
+    r.barrier();
+    drop(release);
+    r.started_on(id, "A");
+    // A constant signal through a high-pass dies away.
+    let out = r.f.pump("A", 4096);
+    assert!(last_left(&out).abs() < 1e-3, "{}", last_left(&out));
+}
+
+#[test]
+fn late_successful_open_after_abandonment_is_closed_and_plays_nothing() {
+    let r = rig_with(Faulty::new(&[("A", 48000, 2)]), Duration::from_millis(200));
+    let p = r.wav("a.wav", 48000, 48000);
+    let release = r.f.hang_opens_then_succeed("A");
+    r.play_on(&p, Some("A"));
+    let (mut wedged, mut failed) = (false, false);
+    while !(wedged && failed) {
+        match r.next_quiet(|| {}) {
+            EngineEvent::Wedged => wedged = true,
+            EngineEvent::PlayFailed { reason, .. } => {
+                assert_eq!(reason, "output device not responding");
+                failed = true;
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+    drop(release); // the stuck open now succeeds, too late
+    r.wait_for("the late stream opened", || r.f.opened.load(SeqCst) == 1);
+    r.wait_for("the late stream was closed again", || r.f.live.load(SeqCst) == 0);
+    assert!(r.f.pump("A", 16).is_empty(), "no stream is left running");
+    let other = r.barrier();
+    assert!(!other.iter().any(|e| matches!(e, EngineEvent::VoiceStarted { .. })), "{other:?}");
+    assert!(r.h.snapshot().voices.is_empty());
+    // The device is usable again, with a fresh stream.
+    let id = r.play_on(&p, Some("A"));
+    r.started_on(id, "A");
+    assert_eq!(r.f.live.load(SeqCst), 1);
+}
+
+// ---- Close deadline ----
+
+#[test]
+fn a_stuck_close_wedges_and_blocks_reopening_until_it_returns() {
+    let r = rig_with(Faulty::new(&[("A", 48000, 2)]), Duration::from_millis(200));
+    let p = r.wav("a.wav", 48000, 48000);
+    let release = r.f.hang_closes("A");
+    let a = r.play_on(&p, Some("A"));
+    r.started_on(a, "A");
+    r.f.unplug("A"); // lost: the engine closes it, and the close hangs
+    loop {
+        if r.next_quiet(|| {}) == EngineEvent::Wedged {
+            break;
+        }
+    }
+    r.f.plug("A", 48000, 2);
+    r.play_on(&p, Some("A"));
+    match r.next_quiet(|| {}) {
+        EngineEvent::PlayFailed { reason, .. } => assert_eq!(reason, "output device not responding"),
+        e => panic!("{e:?}"),
+    }
+    assert_eq!(r.f.opens_of("A").len(), 1, "no second stream while the close is stuck");
+    drop(release);
+    lock(&r.f.hang_close).clear();
+    let end = Instant::now() + TIMEOUT;
+    loop {
+        assert!(Instant::now() < end, "device A never usable again");
+        let id = r.play_on(&p, Some("A"));
+        match r.next_quiet(|| {
+            r.f.pump("A", 0);
+        }) {
+            EngineEvent::VoiceStarted { voice, .. } if voice == id => break,
+            EngineEvent::PlayFailed { .. } => std::thread::sleep(Duration::from_millis(5)),
+            e => panic!("{e:?}"),
+        }
+    }
+}
+
+// ---- Clips that end at once ----
+
+/// A clip shorter than a block, or started at its end, ends in the callback's first pass. The
+/// reaper may not beat the announcement: it is `VoiceStarted`, then `VoiceFinished{ended: true}`.
+#[test]
+fn a_clip_ending_before_it_is_announced_still_starts_then_finishes() {
+    let r = rig(&[("A", 48000, 2)]);
+    let short = r.wav("short.wav", 48000, 100);
+    let long = r.wav("long.wav", 48000, 48000);
+    let stop = Arc::new(AtomicBool::new(false));
+    let pumper = {
+        let (f, stop) = (r.f.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(SeqCst) {
+                f.pump("A", 256); // a tight stand-in for the device callback
+            }
+        })
+    };
+    for i in 0..300 {
+        let mut q = req(if i % 2 == 0 { &short } else { &long });
+        q.device_name = Some("A".into());
+        if i % 2 == 1 {
+            q.start_seconds = 5.0; // past the end
+        }
+        let id = r.h.play(q);
+        let mut started = false;
+        loop {
+            match r.next_quiet(|| {}) {
+                EngineEvent::VoiceStarted { voice, .. } if voice == id => started = true,
+                EngineEvent::VoiceFinished { voice, ended, .. } if voice == id => {
+                    assert!(started, "play {i}: finished before it started");
+                    assert!(ended, "play {i}");
+                    break;
+                }
+                e => panic!("play {i}: {e:?}"),
+            }
+        }
+    }
+    stop.store(true, SeqCst);
+    pumper.join().unwrap();
+}
+
+// ---- Engine going away ----
+
+#[test]
+fn shutdown_fails_plays_still_waiting_for_a_device_or_a_callback() {
+    let r = rig(&[("A", 48000, 2), ("B", 48000, 2)]);
+    let p = r.wav("a.wav", 48000, 48000);
+    let release = r.f.hang_opens_then_succeed("B");
+    r.play_on(&p, Some("B")); // waits behind the open
+    let queued = r.play_on(&p, Some("A")); // queued in the device, its callback never runs
+    r.barrier();
+    let Rig { f, h, ev, dir } = r;
+    drop(h);
+    let mut failed = Vec::new();
+    while let Ok(e) = ev.recv_timeout(Duration::from_millis(200)) {
+        if let EngineEvent::PlayFailed { reason, .. } = e {
+            failed.push(reason);
+        }
+    }
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert!(failed.iter().all(|r| r.contains("engine stopped")), "{failed:?}");
+    let _ = (queued, dir);
+    drop(release);
+    drop(f);
+}
+
+#[test]
+fn engine_panic_fails_plays_still_waiting_for_a_device() {
+    let r = rig(&[("A", 48000, 2), ("B", 48000, 2)]);
+    let p = r.wav("a.wav", 48000, 48000);
+    let release = r.f.hang_opens_then_succeed("B");
+    r.play_on(&p, Some("B"));
+    r.play_on(&p, Some("A"));
+    r.barrier();
+    r.h.inject_panic();
+    let mut failed = Vec::new();
+    let mut error = false;
+    while failed.len() < 2 || !error {
+        match r.next() {
+            EngineEvent::PlayFailed { reason, .. } => failed.push(reason),
+            EngineEvent::EngineError(m) if m.contains("engine stopped") => error = true,
+            EngineEvent::DevicesChanged | EngineEvent::EngineError(_) => {}
+            e => panic!("{e:?}"),
+        }
+    }
+    assert!(failed.iter().all(|r| r.contains("engine stopped")), "{failed:?}");
+    drop(release);
 }

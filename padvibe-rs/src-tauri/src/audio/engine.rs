@@ -46,6 +46,7 @@ const OPEN_RETRY_DELAY: Duration = Duration::from_millis(200);
 pub const STOPPED_BEFORE_START: &str = "stopped before it started";
 const NOT_RESPONDING: &str = "output device not responding";
 const DEVICE_LOST: &str = "output device lost";
+const ENGINE_STOPPED: &str = "audio engine stopped";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayRequest {
@@ -316,7 +317,7 @@ impl EngineHandle {
     pub fn play(&self, req: PlayRequest) -> u64 {
         let id = self.inner.next_id.fetch_add(1, Relaxed);
         if self.inner.shared.dead.load(SeqCst) {
-            let _ = self.inner.ev_tx.send(EngineEvent::PlayFailed { path: req.path, reason: "audio engine stopped".into() });
+            let _ = self.inner.ev_tx.send(EngineEvent::PlayFailed { path: req.path, reason: ENGINE_STOPPED.into() });
         } else {
             self.send(Cmd::Play(id, req));
         }
@@ -472,6 +473,8 @@ struct Device {
     adds_sent: u64,
     /// Last beat count seen, and when it last moved (or the device last had nothing to do).
     beat_seen: (u64, Instant),
+    /// Opened as the default-device fallback for a different name than its key.
+    fallback: bool,
 }
 
 impl Device {
@@ -538,14 +541,15 @@ fn open_device(factory: &dyn SinkFactory, name: &str, buffer_frames: u32, want_c
     rate_cell.store(rate, Relaxed); // before `channels`, whose Release publishes it
     channels.store(ch as usize, Release);
     let beat_seen = (0, Instant::now());
-    Ok(Device { sink, rate, cmds, pending: VecDeque::new(), returned, in_flight: 0, levels, stats, adds_sent: 0, beat_seen })
+    Ok(Device { sink, rate, cmds, pending: VecDeque::new(), returned, in_flight: 0, levels, stats, adds_sent: 0, beat_seen, fallback: false })
 }
 
 /// Opens `key` ("" is the system default) the way the old engine recovered from PaMacCore -9986:
 /// retry once after 200 ms; then, if nothing plays anywhere, rebuild the host and look the name up
-/// again; finally fall back to the default device with 2 channels. Runs on a helper thread;
+/// again; finally fall back to the default device with 2 channels (the returned device is then
+/// marked `fallback`). Runs on a helper thread; `idle` is asked at the moment of failure, and
 /// `progress` restarts the engine's deadline before each new attempt.
-fn open_with_recovery(factory: &dyn SinkFactory, key: &str, buffer_frames: u32, master: &Arc<AtomicU32>, idle: bool, progress: &dyn Fn()) -> Result<Device, String> {
+fn open_with_recovery(factory: &dyn SinkFactory, key: &str, buffer_frames: u32, master: &Arc<AtomicU32>, idle: &dyn Fn() -> bool, progress: &dyn Fn()) -> Result<Device, String> {
     let name = if key.is_empty() { factory.default_name().ok_or("no audio output device")? } else { key.to_string() };
     let open = |name: &str, channels: Option<u16>| {
         open_device(factory, name, buffer_frames, channels, master).inspect_err(|e| tracing::warn!(device = name, error = %e, "cannot open output device"))
@@ -559,7 +563,7 @@ fn open_with_recovery(factory: &dyn SinkFactory, key: &str, buffer_frames: u32, 
         tracing::warn!(device = %name, "device accepted the stream on a plain retry");
         return Ok(d);
     }
-    if idle {
+    if idle() {
         progress();
         factory.rebuild();
         progress();
@@ -576,7 +580,12 @@ fn open_with_recovery(factory: &dyn SinkFactory, key: &str, buffer_frames: u32, 
     progress();
     let fallback = factory.default_name().ok_or("no audio output device")?;
     tracing::warn!(device = %name, %fallback, "falling back to the default output device with 2 channels");
-    open(&fallback, Some(2)).map_err(|e| format!("cannot open output device: {e}"))
+    open(&fallback, Some(2))
+        .map(|mut d| {
+            d.fallback = fallback != name;
+            d
+        })
+        .map_err(|e| format!("cannot open output device: {e}"))
 }
 
 /// State owned by one device callback. `run` must not allocate, free, lock, log or block.
@@ -763,17 +772,34 @@ impl Worker {
                     // Plays already queued would otherwise vanish silently.
                     while let Ok(cmd) = rx.try_recv() {
                         if let Cmd::Play(_, req) = cmd {
-                            self.emit(EngineEvent::PlayFailed { path: req.path, reason: "audio engine stopped".into() });
+                            self.emit(EngineEvent::PlayFailed { path: req.path, reason: ENGINE_STOPPED.into() });
                         }
                     }
+                    let _ = catch_unwind(AssertUnwindSafe(|| self.fail_unstarted()));
                     return;
                 }
             }
         }
     }
 
+    /// Reports plays that never started (queued behind an open, or not yet adopted by their
+    /// callback) as failed: the engine is going away.
+    fn fail_unstarted(&mut self) {
+        for slot in self.devices.values_mut() {
+            if let Slot::Opening(plays) = slot {
+                for (_, req) in plays.drain(..) {
+                    let _ = self.events.send(EngineEvent::PlayFailed { path: req.path, reason: ENGINE_STOPPED.into() });
+                }
+            }
+        }
+        for e in self.take_where(|e| !e.announced) {
+            self.emit(EngineEvent::PlayFailed { path: e.path, reason: ENGINE_STOPPED.into() });
+        }
+    }
+
     /// Closes every device on helper threads and waits up to one deadline for them.
     fn shutdown(&mut self) {
+        self.fail_unstarted();
         let keys: Vec<String> = self.devices.keys().cloned().collect();
         for key in keys {
             if let Some(Slot::Open(dev)) = self.devices.remove(&key) {
@@ -818,24 +844,40 @@ impl Worker {
                 self.remove_where(|e| e.path == path);
                 self.cache.evict(Path::new(&path));
             }
-            Cmd::Seek(path, secs) => self.for_path(&path, |e| {
-                e.seeks_sent += 1;
+            // Plays still waiting for their device take the change too (`patch_queued`).
+            Cmd::Seek(path, secs) => {
                 // NaN and negatives go to 0; huge values saturate and the source clamps them.
-                AudioCmd::Seek(e.id, (secs.max(0.0) * e.rate as f64) as usize)
-            }),
-            Cmd::Looping(path, on) => self.for_path(&path, |e| {
-                e.looping = on;
-                AudioCmd::Looping(e.id, on)
-            }),
-            Cmd::Volume(path, v) => self.for_path(&path, |e| AudioCmd::Volume(e.id, v)),
-            Cmd::Filter(path, kind, hz) => self.for_path(&path, |e| AudioCmd::Filter(e.id, kind, hz, e.rate)),
+                self.patch_queued(&path, |r| r.start_seconds = secs.max(0.0));
+                self.for_path(&path, |e| {
+                    e.seeks_sent += 1;
+                    AudioCmd::Seek(e.id, (secs.max(0.0) * e.rate as f64) as usize)
+                });
+            }
+            Cmd::Looping(path, on) => {
+                self.patch_queued(&path, |r| r.looping = on);
+                self.for_path(&path, |e| {
+                    e.looping = on;
+                    AudioCmd::Looping(e.id, on)
+                });
+            }
+            Cmd::Volume(path, v) => {
+                self.patch_queued(&path, |r| r.volume = v);
+                self.for_path(&path, |e| AudioCmd::Volume(e.id, v));
+            }
+            Cmd::Filter(path, kind, hz) => {
+                self.patch_queued(&path, |r| (r.filter_type, r.filter_hz) = (kind, hz));
+                self.for_path(&path, |e| AudioCmd::Filter(e.id, kind, hz, e.rate));
+            }
             Cmd::Select(name) => {
                 self.selected = name;
                 let key = self.selected.clone().unwrap_or_default();
+                self.retry_fallbacks(); // the device may be back; the list is refreshed below
                 if !self.devices.contains_key(&key) {
                     if let Err(reason) = self.start_open(&key) {
                         tracing::warn!(device = %key, %reason, "cannot open the selected device");
                     }
+                } else if matches!(self.devices.get(&key), Some(Slot::Open(d)) if d.fallback) {
+                    self.spawn_list(); // still on a fallback: `listed` retries once the name shows up
                 }
             }
             Cmd::Refresh => self.spawn_list(),
@@ -938,9 +980,11 @@ impl Worker {
         if self.blocked(key) {
             return Err(NOT_RESPONDING.into());
         }
-        let idle = lock(&self.shared).voices.is_empty();
-        let (factory, master, frames, k) = (self.factory.clone(), self.master.clone(), self.settings.buffer_frames, key.to_string());
-        let job = move |progress: &dyn Fn()| JobMsg::Opened(open_with_recovery(&*factory, &k, frames, &master, idle, progress));
+        let (factory, master, frames, k, shared) = (self.factory.clone(), self.master.clone(), self.settings.buffer_frames, key.to_string(), self.shared.clone());
+        let job = move |progress: &dyn Fn()| {
+            let idle = || lock(&shared).voices.is_empty();
+            JobMsg::Opened(open_with_recovery(&*factory, &k, frames, &master, &idle, progress))
+        };
         if !self.spawn_job(JobKind::Open(key.into()), job) {
             return Err("cannot start an audio thread".into());
         }
@@ -1041,6 +1085,27 @@ impl Worker {
             self.emit(EngineEvent::EngineError("no audio output devices found".into()));
         }
         self.listed = true;
+        self.retry_fallbacks();
+    }
+
+    /// Closes fallback streams that carry no voices while the device they stand in for is listed;
+    /// the next play (or `select_device`) then opens the real device. Playing voices finish where
+    /// they are.
+    fn retry_fallbacks(&mut self) {
+        let listed: Vec<String> = self.shared.devices.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|d| d.name.clone()).collect();
+        let busy: Vec<String> = lock(&self.shared).voices.iter().map(|e| e.device.clone()).collect();
+        let back: Vec<String> = self
+            .devices
+            .iter()
+            .filter(|(key, slot)| matches!(slot, Slot::Open(d) if d.fallback) && listed.contains(key) && !busy.contains(key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in back {
+            if let Some(Slot::Open(dev)) = self.devices.remove(&key) {
+                tracing::info!(device = %key, "device is back; closing its fallback stream");
+                self.close_device(key, dev);
+            }
+        }
     }
 
     /// Drops cached copies at rates no open device uses (after any open, close or rate change).
@@ -1097,6 +1162,16 @@ impl Worker {
         }
         for path in gone {
             self.emit(EngineEvent::PlayFailed { path, reason: STOPPED_BEFORE_START.into() });
+        }
+    }
+
+    /// Applies a fader, loop, filter or seek change to plays of `path` still queued behind a
+    /// device open, so the voice starts the way the caller last set it.
+    fn patch_queued(&mut self, path: &str, change: impl Fn(&mut PlayRequest)) {
+        for slot in self.devices.values_mut() {
+            if let Slot::Opening(plays) = slot {
+                plays.iter_mut().filter(|(_, r)| r.path == path).for_each(|(_, r)| change(r));
+            }
         }
     }
 
@@ -1201,7 +1276,9 @@ impl Worker {
         }
         self.announce();
         if !self.shared.reaper_paused.load(SeqCst) {
-            self.remove_where(Entry::ended);
+            // Only voices already announced: one that ended before it was adopted still gets its
+            // `VoiceStarted` first (a clip shorter than a block).
+            self.remove_where(|e| e.announced && e.ended());
         }
         self.expire_jobs(now);
     }
