@@ -17,6 +17,7 @@
   --green: #3ddc84;
   --green-soft: rgba(61, 220, 132, 0.12);
   --red: #d13438;
+  --amber: #f2b93b;
   --track: #2a2d33;
   --thumb: #2a2d33;
   --meter-off: #1a1c20;
@@ -46,6 +47,7 @@
   --green: #0f9d58;
   --green-soft: rgba(15, 157, 88, 0.12);
   --red: #c62828;
+  --amber: #a35f00;
   --track: #e3e6ea;
   --thumb: #ffffff;
   --meter-off: #eef0f3;
@@ -75,6 +77,7 @@
     --green: #0f9d58;
     --green-soft: rgba(15, 157, 88, 0.12);
     --red: #c62828;
+    --amber: #a35f00;
     --track: #e3e6ea;
     --thumb: #ffffff;
     --meter-off: #eef0f3;
