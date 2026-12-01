@@ -90,6 +90,16 @@ Tasks are ordered by dependency (a task only uses interfaces from earlier tasks)
 - [ ] **Step 4:** Run `cargo test --test storage_migrate`. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(rs): models and storage with v1 to v2 migration`.
 
+### Task 3b: Volume position migration (added after user feedback: analog-style faders)
+
+**Files:** Modify `src/storage/migrate.rs`; Test `tests/storage_migrate.rs`.
+
+**Interfaces:** Produces: the v1→v2 migration additionally sets `pads.volume = cbrt(volume)` and `faders.volume = cbrt(volume)` (clamped to `[0,1]`, NULL stays NULL/default 1.0, NaN/negative → 0, > 1 → 1).
+
+- [ ] **Step 1:** Write failing tests `migration_converts_linear_volume_to_fader_position` (0.125 → 0.5, 1.0 → 1.0, 0.0 → 0.0, 0.5 → 0.7937), `migration_clamps_invalid_volumes`, and `second_open_does_not_convert_again` (idempotent: user_version 2 never reconverts).
+- [ ] **Step 2:** Run `cargo test --test storage_migrate`; expect FAIL. Implement inside the existing migration transaction. Run again; expect PASS.
+- [ ] **Step 3: Commit** `feat(rs): migrate linear volumes to fader positions`.
+
 ### Task 4: Incremental saves
 
 **Files:**
@@ -192,6 +202,16 @@ Tasks are ordered by dependency (a task only uses interfaces from earlier tasks)
 - [ ] **Step 4:** Run. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(rs): audio engine on a null sink`.
 
+### Task 9b: Gain taper and per-sample gain smoothing (added after user feedback)
+
+**Files:** Create `src/audio/taper.rs`; Modify `src/audio/mixer.rs`, `src/audio/engine.rs`, `src/audio/mod.rs`; Test `tests/taper.rs`, `tests/mixer.rs`.
+
+**Interfaces:** Produces: `taper::position_to_gain(p: f32) -> f32` (`p.clamp(0,1)^3`, NaN → 0), `taper::gain_to_position(g: f32) -> f32` (`cbrt`), `taper::position_to_db(p: f32) -> f32` (`60*log10(p)`, `-inf` at 0); in the mixer a `Smoothed` gain per voice and for the master (one-pole, time constant 10 ms, snap within 1e-5, no allocation), set through the existing volume commands (the engine still receives GAIN, the controller applies the taper).
+
+- [ ] **Step 1:** Write failing tests: `taper_known_points` (p=1→1.0, .9→0.729, .75→0.4219, .5→0.125, .25→0.015625, 0→0.0, NaN→0.0, 2.0→1.0, -1→0.0; dB at 0.5 = -18.06 dB), `taper_roundtrip`, `gain_step_has_no_zipper` (a 0→1 gain step produces a monotonic sample ramp whose largest sample-to-sample gain difference is below 1/(0.010·sr)·1.5 and reaches 99% within 50 ms at 48 kHz), `midi_staircase_is_smooth` (feed 128 target steps 1/127 apart every 10 ms, assert the output gain curve has no step larger than the single-step delta), `new_voice_starts_at_target_gain`, `smoother_does_not_allocate` (reuse the counting allocator test), `master_volume_is_smoothed`.
+- [ ] **Step 2:** Run `cargo test --test taper --test mixer`; expect FAIL. Implement; run again; expect PASS.
+- [ ] **Step 3: Commit** `feat(rs): audio taper and smoothed gain`.
+
 ### Task 10: Devices, cpal sink, recovery, stall handling
 
 **Files:**
@@ -221,7 +241,7 @@ Tasks are ordered by dependency (a task only uses interfaces from earlier tasks)
   - `trait Clock: Send + Sync { fn now(&self) -> Instant; }` with `SystemClock` and a `ManualClock` test double (`advance(Duration)`).
   - `trait Emitter: Send + Sync { fn state(&self, s: &StateSnapshot); fn transport(&self, t: &TransportSnapshot); fn levels(&self, l: &LevelsSnapshot); fn notice(&self, message: &str); }` plus `RecordingEmitter` test double.
   - `enum PadState { Empty, Stopped, Starting, Playing, Paused }`
-  - `struct Controller` with `Controller::new(storage: Storage, engine: EngineHandle, emitter: Arc<dyn Emitter>, clock: Arc<dyn Clock>) -> Controller`; `play_pad(&mut self, i: usize)`, `stop_pad(&mut self, i: usize)`, `stop_all(&mut self)`, `seek_pad(&mut self, i: usize, fraction: f64)`, `skip_pad(&mut self, i: usize, seconds: f64)`, `restart_pad(&mut self, i: usize)`, `switch_tab(&mut self, i: usize)`, `update_pad_volume(&mut self, i: usize, v: f64)`, `update_master_volume(&mut self, v: f64)`, `handle_engine_event(&mut self, e: EngineEvent)`, `tick(&mut self)` (expiry timers, debounces), `state_snapshot(&self) -> StateSnapshot`, `transport_snapshot(&self) -> TransportSnapshot`; errors are values, never panics; index arguments return `Err(CtlError::InvalidIndex)`.
+  - `struct Controller` with `Controller::new(storage: Storage, engine: EngineHandle, emitter: Arc<dyn Emitter>, clock: Arc<dyn Clock>) -> Controller`; `play_pad(&mut self, i: usize)`, `stop_pad(&mut self, i: usize)`, `stop_all(&mut self)`, `seek_pad(&mut self, i: usize, fraction: f64)`, `skip_pad(&mut self, i: usize, seconds: f64)`, `restart_pad(&mut self, i: usize)`, `switch_tab(&mut self, i: usize)`, `update_pad_volume(&mut self, i: usize, v: f64)` (v is a fader POSITION; the controller sends `taper::position_to_gain(v)` to the engine), `update_master_volume(&mut self, v: f64)`, `handle_engine_event(&mut self, e: EngineEvent)`, `tick(&mut self)` (expiry timers, debounces), `state_snapshot(&self) -> StateSnapshot`, `transport_snapshot(&self) -> TransportSnapshot`; errors are values, never panics; index arguments return `Err(CtlError::InvalidIndex)`.
   - `struct StateSnapshot` and `TransportSnapshot` are `serde::Serialize` (fields as the UI needs: groups with pads, faders, settings, active group index, pad states, positions, durations, remaining timer).
 
 - [ ] **Step 1: Write failing tests** (`NullSinkFactory` + `ManualClock` + `RecordingEmitter`): `play_then_play_again_pauses_and_stores_cursor_then_resumes_there`; `stop_clears_stored_position`; `two_pads_same_path_share_state`; `pad_with_no_path_does_nothing`; `missing_file_clears_path_and_saves`; `play_marks_starting_until_voice_started`; `repeat_trigger_while_starting_is_ignored`; `starting_expires_after_2s_without_confirmation`; `play_failed_clears_starting_and_emits_notice` (corrupt file; Review Focus 1); `switch_tab_stops_all_and_ignores_plays_for_100ms`; `stop_all_stops_everything`; `bad_indexes_are_errors_not_panics` (usize::MAX, out of range); `update_pad_volume_persists_and_applies_live`; `rapid_trigger_storm_never_creates_duplicate_voices` (100 plays of one pad in one tick → one voice).
