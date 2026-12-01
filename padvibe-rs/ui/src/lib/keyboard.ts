@@ -6,7 +6,7 @@ export type KeyAction =
   | { type: 'stopAll' };
 
 /** The key as typed without Shift: letters and digits come from `code`, so Shift+1 still reads "1". */
-function keyOf(e: KeyboardEvent): string {
+export function keyOf(e: KeyboardEvent): string {
   const m = /^(?:Key|Digit)(.)$/.exec(e.code ?? '');
   return (m ? m[1] : e.key).toLowerCase();
 }

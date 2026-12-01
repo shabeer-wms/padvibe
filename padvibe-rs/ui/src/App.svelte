@@ -1,5 +1,6 @@
 <script lang="ts">
   import BottomBar from './components/BottomBar.svelte';
+  import DialogHost from './components/dialogs/DialogHost.svelte';
   import Mixer from './components/Mixer.svelte';
   import PadGrid from './components/PadGrid.svelte';
   import Toasts from './components/Toasts.svelte';
@@ -34,6 +35,7 @@
     <Mixer open={mixerOpen} />
   </div>
   <BottomBar />
+  <DialogHost />
   <Toasts />
 </div>
 

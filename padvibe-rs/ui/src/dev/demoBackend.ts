@@ -51,7 +51,12 @@ const snap: StateSnapshot = {
     selectedAudioDeviceName: 'Scarlett 2i2', remoteEndpointUrl: '', webhookIntervalMs: 1000, gridColumns: 5,
     themeMode: urlTheme === 'light' || urlTheme === 'system' ? urlTheme : 'dark', midiDeviceName: 'RODECaster Pro', bufferFrames: 256,
   },
-  audioDevices: [], midiDevices: [],
+  audioDevices: [
+    { id: 0, name: 'Scarlett 2i2', channels: 2, isDefault: true, isSelected: true },
+    { id: 1, name: 'Scarlett 18i20', channels: 8, isDefault: false, isSelected: false },
+    { id: 2, name: 'MacBook Pro Speakers', channels: 2, isDefault: false, isSelected: false },
+  ],
+  midiDevices: [{ name: 'RODECaster Pro', connected: true }],
   engine: { status: 'ready', message: null, sampleRate: 48000, deviceName: 'Scarlett 2i2' },
   http: { kind: 'running' }, timerSocket: { kind: 'running' }, localIp: '192.168.1.20',
   logPath: '/demo/padvibe.log', learning: false, startupError: null,
@@ -96,6 +101,20 @@ function peaks(path: string) {
   return Array.from({ length: 160 }, (_, k) => Math.abs(Math.sin(k * 0.55 + seed) * Math.cos(k * 0.23 + seed * 1.9)));
 }
 
+// MIDI Learn: the "controller" answers 1.2 s after start_learn, as the Rust core would.
+let learnTimer: ReturnType<typeof setTimeout> | undefined;
+function startLearn(t: { target: 'pad' | 'fader'; id: number }) {
+  clearTimeout(learnTimer);
+  snap.learning = true;
+  learnTimer = setTimeout(() => {
+    if (t.target === 'pad') cur()[t.id].midiNote = 10000 + 36 + t.id;
+    else snap.faders[t.id].midiCc = 20 + t.id;
+    snap.learning = false;
+    void emit('midi_learned', t);
+    void pushState();
+  }, 1200);
+}
+
 const handlers: Record<string, (a: any) => unknown> = {
   get_state: () => structuredClone(snap),
   get_waveform: ({ path }) => peaks(path),
@@ -115,6 +134,26 @@ const handlers: Record<string, (a: any) => unknown> = {
   },
   clear_pad: ({ i }) => Object.assign(cur()[i], { path: null, name: '', state: 'empty', positionSeconds: 0, durationSeconds: 0, keyboardShortcut: null }),
   rename_pad: ({ i, name }) => { cur()[i].name = name; },
+  update_pad_volume: ({ i, volume }) => { cur()[i].volume = volume; },
+  set_pad_looping: ({ i, on }) => { cur()[i].isLooping = on; },
+  set_pad_background: ({ i, on }) => { cur()[i].isBackground = on; },
+  set_pad_shortcut: ({ i, key }) => {
+    const other = cur().find((p, n) => n !== i && key && p.keyboardShortcut?.toLowerCase() === key);
+    if (other) throw new Error(`Key ${key.toUpperCase()} is already used by ${other.name || 'another pad'}`);
+    cur()[i].keyboardShortcut = key;
+  },
+  set_pad_midi: ({ i, id }) => { cur()[i].midiNote = id; },
+  set_pad_output: ({ i, device, channels }) => Object.assign(cur()[i], { deviceName: device, outputChannels: channels }),
+  set_pad_filter: ({ i, filterType, hz }) => Object.assign(cur()[i], { filterType, filterFrequency: hz }),
+  assign_pad_fader: ({ i, fader }) => { cur()[i].faderId = fader; },
+  rename_fader: ({ id, name }) => { snap.faders.find((f) => f.id === id)!.name = name; },
+  delete_fader: ({ id }) => {
+    snap.faders = snap.faders.filter((f) => f.id !== id);
+    snap.banks.forEach((b) => b.pads.forEach((p) => p.faderId === id && (p.faderId = null)));
+  },
+  set_fader_midi: ({ id, cc }) => { snap.faders.find((f) => f.id === id)!.midiCc = cc; },
+  start_learn: ({ target }) => startLearn(target),
+  cancel_learn: () => { clearTimeout(learnTimer); snap.learning = false; },
   update_fader_volume: ({ idx, volume }) => { snap.faders[idx].volume = volume; },
   update_master_volume: ({ volume }) => { snap.masterVolume = volume; },
   add_fader: ({ name }) => {

@@ -21,6 +21,12 @@
   async function remove(i: number) {
     if (await confirm('Delete bank', `Delete "${banks[i].name}" and all its pads?`)) act(deleteBank(i));
   }
+
+  // Built with the index as a plain number: the menu closes (menu = null) before an item runs.
+  const menuItems = (i: number) => [
+    { label: 'Rename', onselect: () => rename(i) },
+    { label: 'Delete', onselect: () => remove(i), danger: true, disabled: banks.length <= 1 },
+  ];
 </script>
 
 <div class="tabs" role="tablist" aria-label="Banks">
@@ -44,16 +50,7 @@
 </div>
 
 {#if menu}
-  {@const i = menu.i}
-  <ContextMenu
-    x={menu.x}
-    y={menu.y}
-    onclose={() => (menu = null)}
-    items={[
-      { label: 'Rename', onselect: () => rename(i) },
-      { label: 'Delete', onselect: () => remove(i), danger: true, disabled: banks.length <= 1 },
-    ]}
-  />
+  <ContextMenu x={menu.x} y={menu.y} onclose={() => (menu = null)} items={menuItems(menu.i)} />
 {/if}
 
 <style>
