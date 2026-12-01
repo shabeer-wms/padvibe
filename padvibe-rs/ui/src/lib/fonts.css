@@ -233,7 +233,9 @@
 }
 
 :root {
-  --font-sans: Inter, 'Noto Sans Malayalam', 'Noto Sans Devanagari', 'Noto Sans Arabic', system-ui, 'Noto Color Emoji', sans-serif;
-  /* file names are shown in the mono face too, so it needs the script fallbacks as well */
-  --font-mono: 'JetBrains Mono', ui-monospace, 'Noto Sans Malayalam', 'Noto Sans Devanagari', 'Noto Sans Arabic', 'Noto Color Emoji', monospace;
+  --font-sans: Inter, 'Noto Sans Malayalam', 'Noto Sans Devanagari', 'Noto Sans Arabic', 'Noto Color Emoji', system-ui, sans-serif;
+  /* File names are shown in the mono face too, so it needs the script fallbacks as well. They come
+     before ui-monospace so these scripts always draw with the bundled fonts, not whatever system
+     monospace happens to cover them; JetBrains Mono stays first and covers Latin by unicode-range. */
+  --font-mono: 'JetBrains Mono', 'Noto Sans Malayalam', 'Noto Sans Devanagari', 'Noto Sans Arabic', 'Noto Color Emoji', ui-monospace, monospace;
 }
