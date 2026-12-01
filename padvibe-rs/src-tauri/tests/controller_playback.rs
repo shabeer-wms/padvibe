@@ -534,3 +534,131 @@ fn transport_snapshot_keys_are_camel_case() {
     p.sort();
     assert_eq!(p, ["durationSeconds", "positionSeconds", "state"]);
 }
+
+// ---- Task 11 review fixes ----
+
+fn path_of(r: &Rig, i: usize) -> String {
+    r.ctl.state_snapshot().banks[0].pads[i].path.clone().unwrap()
+}
+
+fn voice_id(r: &Rig) -> u64 {
+    r.engine.snapshot().voices[0].voice
+}
+
+#[test]
+fn end_while_paused_stops_at_zero() {
+    let mut r = rig();
+    r.play_until_playing(3);
+    let v = voice_id(&r);
+    r.ctl.play_pad(3).unwrap();
+    assert_eq!(r.state(3), PadState::Paused);
+    // The track ran out just as the pause was pressed.
+    r.ctl.handle_engine_event(EngineEvent::VoiceFinished { voice: v, path: path_of(&r, 3), position_s: 2.0, ended: true });
+    assert_eq!(r.state(3), PadState::Stopped);
+    assert_eq!(r.position(3), 0.0);
+}
+
+#[test]
+fn engine_death_clears_starting_notices_once_and_later_plays_fail_fast() {
+    let mut r = rig();
+    r.ctl.play_pad(0).unwrap(); // never pumped: stays Starting
+    r.engine.inject_panic();
+    r.until("engine death seen", |r| r.ctl.state_snapshot().engine.status == padvibe_lib::snapshot::EngineStatus::Error && r.state(0) == PadState::Stopped);
+    r.settle(30, false);
+    let n = r.notices();
+    assert_eq!(n.len(), 1, "{n:?}");
+    // A later trigger fails at once; it must not hang in Starting and expire as "slow".
+    r.ctl.play_pad(3).unwrap();
+    r.until("failure handled", |r| r.state(3) == PadState::Stopped);
+    r.ctl.play_pad(0).unwrap();
+    r.until("failure handled", |r| r.state(0) == PadState::Stopped);
+    r.clock.advance(Duration::from_millis(2100));
+    r.ctl.tick();
+    assert_eq!(r.notices().len(), 1, "one notice for the death, none per failed play or as slow: {:?}", r.notices());
+}
+
+#[test]
+fn vanished_file_that_is_still_playing_can_be_paused() {
+    let mut r = rig();
+    r.play_until_playing(3);
+    std::fs::remove_file(path_of(&r, 3)).unwrap();
+    r.ctl.play_pad(3).unwrap();
+    assert_eq!(r.state(3), PadState::Paused);
+    assert!(r.ctl.state_snapshot().banks[0].pads[3].path.is_some());
+}
+
+#[test]
+fn flush_pending_persists_throttled_volumes_now() {
+    let mut r = rig();
+    r.ctl.update_pad_volume(3, 0.1).unwrap();
+    r.clock.advance(Duration::from_millis(10));
+    r.ctl.update_pad_volume(3, 0.2).unwrap();
+    assert_eq!(r.reopen_pad(0, 3).volume, 0.1);
+    r.ctl.flush_pending();
+    assert_eq!(r.reopen_pad(0, 3).volume, 0.2);
+}
+
+#[test]
+fn play_failed_for_an_unknown_path_is_not_tracked() {
+    let mut r = rig();
+    let before = r.ctl.tracked_paths();
+    r.ctl.handle_engine_event(EngineEvent::PlayFailed { path: "/nowhere/x.wav".into(), reason: "nope".into() });
+    assert_eq!(r.ctl.tracked_paths(), before);
+}
+
+#[test]
+fn stale_voice_finished_does_not_stop_a_newer_play() {
+    let mut r = rig();
+    r.play_until_playing(3);
+    let old = voice_id(&r);
+    r.ctl.stop_pad(3).unwrap();
+    r.until("old voice gone", |r| r.voices() == 0);
+    r.play_until_playing(3);
+    assert_ne!(voice_id(&r), old);
+    r.ctl.handle_engine_event(EngineEvent::VoiceFinished { voice: old, path: path_of(&r, 3), position_s: 0.0, ended: true });
+    assert_eq!(r.state(3), PadState::Playing);
+}
+
+#[test]
+fn initial_play_volume_is_position_cubed() {
+    let mut r = rig();
+    r.ctl.update_pad_volume(3, 0.5).unwrap();
+    r.play_until_playing(3);
+    close(level(&r, 4800) as f64, (SAMPLE * 0.125) as f64, 1e-3);
+}
+
+#[test]
+fn levels_snapshot_is_camel_case() {
+    let l = padvibe_lib::snapshot::LevelsSnapshot { peak_l: 0.5, peak_r: 0.25, rms_l: 0.125, rms_r: 0.0625 };
+    assert_eq!(serde_json::to_value(l).unwrap(), serde_json::json!({"peakL": 0.5, "peakR": 0.25, "rmsL": 0.125, "rmsR": 0.0625}));
+}
+
+#[test]
+fn play_unanswered_by_a_dying_engine_does_not_block_later_starts() {
+    let mut r = rig();
+    r.ctl.play_pad(0).unwrap(); // never pumped: Starting, one play outstanding
+    let ev = r.engine.events();
+    r.engine.inject_panic();
+    let end = Instant::now() + TIMEOUT;
+    while !r.engine.snapshot().engine_dead {
+        assert!(Instant::now() < end, "engine never died");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    while ev.recv_timeout(Duration::from_millis(20)).is_ok() {} // the answer to that play is lost
+    r.ctl.tick();
+    assert_eq!(r.state(0), PadState::Stopped);
+    r.ctl.play_pad(0).unwrap();
+    r.until("failure handled", |r| r.state(0) == PadState::Stopped);
+}
+
+#[test]
+fn a_cleared_missing_path_drops_its_bookkeeping() {
+    let mut r = rig();
+    r.play_until_playing(6);
+    r.ctl.stop_pad(6).unwrap();
+    let before = r.ctl.tracked_paths();
+    std::fs::remove_file(path_of(&r, 6)).unwrap();
+    r.ctl.play_pad(6).unwrap();
+    assert_eq!(r.state(6), PadState::Empty);
+    assert_eq!(r.ctl.tracked_paths(), before - 1);
+}

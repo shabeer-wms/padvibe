@@ -87,6 +87,24 @@ struct VolumeSave {
     pending: bool,
 }
 
+impl VolumeSave {
+    /// True when the value should be saved now; otherwise it is marked pending.
+    fn hit(&mut self, now: Instant) -> bool {
+        self.pending = true;
+        self.due(now, false)
+    }
+
+    /// True (and no longer pending) when a pending save is due, or whenever pending if `force`.
+    fn due(&mut self, now: Instant, force: bool) -> bool {
+        if self.pending && (force || since(now, self.last) >= VOLUME_SAVE_EVERY) {
+            self.pending = false;
+            self.last = Some(now);
+            return true;
+        }
+        false
+    }
+}
+
 /// The one place a fader position becomes engine gain.
 fn gain(position: f64) -> f32 {
     taper::position_to_gain(position as f32)

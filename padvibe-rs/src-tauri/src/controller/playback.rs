@@ -31,42 +31,54 @@ impl Controller {
             return Ok(());
         }
         let Some(path) = pad.path.clone() else { return Ok(()) };
-        if !Path::new(&path).exists() {
-            tracing::warn!(%path, "pad file is missing; clearing the pad's path");
-            self.groups[self.active].pads[i].path = None;
-            self.save_pad(self.active, i);
-            self.dirty = true;
-            return Ok(());
-        }
-        let t = self.tracks.entry(path.clone()).or_default();
-        match t.phase {
+        match self.tracks.get(&path).map(|t| t.phase).unwrap_or_default() {
             Phase::Starting { .. } => return Ok(()),
             Phase::Playing { voice } => {
-                // Pause: the cursor is corrected by the `VoiceFinished` this stop produces.
+                // Pause: the cursor is corrected by the `VoiceFinished` this stop produces. No stat
+                // here: a file that vanished while playing from the cache must still pause.
                 self.engine.stop_path(&path);
-                if let Some(v) = self.engine.snapshot().voices.iter().find(|v| v.voice == voice) {
-                    t.position = v.position_s;
+                let at = self.engine.snapshot().voices.iter().find(|v| v.voice == voice).map(|v| v.position_s);
+                let t = self.tracks.get_mut(&path).expect("a playing path is tracked");
+                if let Some(at) = at {
+                    t.position = at;
                 }
                 t.phase = Phase::Paused;
             }
             Phase::Stopped | Phase::Paused => {
-                let voice = self.engine.play(PlayRequest {
-                    path,
-                    device_name: pad.device_name.clone(),
-                    volume: gain(pad.volume),
-                    looping: pad.is_looping,
-                    output_channels: pad.output_channels.clone(),
-                    filter_type: pad.filter_type,
-                    filter_hz: pad.filter_frequency as f32,
-                    start_seconds: t.position,
-                });
-                t.outstanding += 1;
-                t.background = pad.is_background;
-                t.phase = Phase::Starting { voice, since: now };
+                if !Path::new(&path).exists() {
+                    tracing::warn!(%path, "pad file is missing; clearing the pad's path");
+                    self.groups[self.active].pads[i].path = None;
+                    self.save_pad(self.active, i);
+                    self.forget_if_unreferenced(&path);
+                    self.dirty = true;
+                    return Ok(());
+                }
+                let start = self.tracks.get(&path).map_or(0.0, |t| t.position);
+                self.start_voice(path, &pad, start);
             }
         }
         self.dirty = true;
         Ok(())
+    }
+
+    /// Sends a play for `path` with the pad's settings and marks it `Starting`.
+    pub(super) fn start_voice(&mut self, path: String, pad: &Pad, start_seconds: f64) {
+        let voice = self.engine.play(PlayRequest {
+            path: path.clone(),
+            device_name: pad.device_name.clone(),
+            volume: gain(pad.volume),
+            looping: pad.is_looping,
+            output_channels: pad.output_channels.clone(),
+            filter_type: pad.filter_type,
+            filter_hz: pad.filter_frequency as f32,
+            start_seconds,
+        });
+        let t = self.tracks.entry(path).or_default();
+        t.outstanding += 1;
+        t.background = pad.is_background;
+        t.position = start_seconds;
+        t.phase = Phase::Starting { voice, since: self.clock.now() };
+        self.dirty = true;
     }
 
     /// Stops every voice of the pad's path and forgets its stored cursor.
@@ -163,25 +175,16 @@ impl Controller {
 
     pub(super) fn save_volume(&mut self, bank: usize, i: usize) {
         let now = self.clock.now();
-        let s = self.volume_saves.entry((bank, i)).or_default();
-        if since(now, s.last) >= VOLUME_SAVE_EVERY {
-            s.last = Some(now);
-            s.pending = false;
+        if self.volume_saves.entry((bank, i)).or_default().hit(now) {
             self.save_pad(bank, i);
-        } else {
-            s.pending = true;
         }
     }
 
-    pub(super) fn flush_volume_saves(&mut self, now: Instant) {
-        let due: Vec<(usize, usize)> = self
-            .volume_saves
-            .iter()
-            .filter(|(_, s)| s.pending && since(now, s.last) >= VOLUME_SAVE_EVERY)
-            .map(|(k, _)| *k)
-            .collect();
+    /// Writes the pending throttled saves that are due (all of them when `force`).
+    pub(super) fn flush_volume_saves(&mut self, now: Instant, force: bool) {
+        let due: Vec<(usize, usize)> =
+            self.volume_saves.iter_mut().filter_map(|(k, s)| s.due(now, force).then_some(*k)).collect();
         for (bank, i) in due {
-            self.volume_saves.insert((bank, i), VolumeSave { last: Some(now), pending: false });
             self.save_pad(bank, i);
         }
     }
@@ -194,6 +197,35 @@ impl Controller {
             tracing::error!(error = %e, "saving a pad failed");
             self.emitter.notice(&format!("Could not save: {e}"));
         }
+    }
+
+    /// Persists every throttled volume now (the app calls this on shutdown).
+    pub fn flush_pending(&mut self) {
+        self.flush_volume_saves(self.clock.now(), true);
+    }
+
+    /// Plays the engine will never answer (it died or failed) must not keep a later start waiting.
+    fn forget_outstanding(&mut self) {
+        for t in self.tracks.values_mut() {
+            t.outstanding = 0;
+        }
+    }
+
+    pub(super) fn is_referenced(&self, path: &str) -> bool {
+        self.groups.iter().flat_map(|g| &g.pads).any(|p| p.path.as_deref() == Some(path))
+    }
+
+    /// Drops a stopped path's bookkeeping once no pad uses it (keeps `tracks` bounded).
+    pub(super) fn forget_if_unreferenced(&mut self, path: &str) {
+        if !self.is_referenced(path) && self.tracks.get(path).is_some_and(|t| t.phase == Phase::Stopped) {
+            self.tracks.remove(path);
+        }
+    }
+
+    /// Test hook: paths with playback bookkeeping.
+    #[doc(hidden)]
+    pub fn tracked_paths(&self) -> usize {
+        self.tracks.len()
     }
 
     // ---- engine events and the tick ----
@@ -213,6 +245,11 @@ impl Controller {
             EngineEvent::VoiceFinished { voice, path, position_s, ended } => {
                 let Some(t) = self.tracks.get_mut(&path) else { return };
                 match t.phase {
+                    // Ended just as it was paused: it is over, not paused at its end.
+                    Phase::Paused if ended => {
+                        t.phase = Phase::Stopped;
+                        t.position = 0.0;
+                    }
                     Phase::Paused => t.position = position_s,
                     Phase::Playing { voice: v } if v == voice => {
                         t.phase = Phase::Stopped;
@@ -225,18 +262,22 @@ impl Controller {
                 }
             }
             EngineEvent::PlayFailed { path, reason } => {
-                let t = self.tracks.entry(path.clone()).or_default();
-                t.outstanding = t.outstanding.saturating_sub(1);
-                if matches!(t.phase, Phase::Starting { .. }) && t.outstanding == 0 {
-                    t.phase = Phase::Stopped;
+                // A path no pad tracks (released meanwhile) gets no entry: the map stays bounded.
+                if let Some(t) = self.tracks.get_mut(&path) {
+                    t.outstanding = t.outstanding.saturating_sub(1);
+                    if matches!(t.phase, Phase::Starting { .. }) && t.outstanding == 0 {
+                        t.phase = Phase::Stopped;
+                    }
                 }
-                if reason != STOPPED_BEFORE_START {
+                // A dead engine fails every play; its one `EngineError` notice already says so.
+                if reason != STOPPED_BEFORE_START && !self.engine.snapshot().engine_dead {
                     tracing::warn!(%path, %reason, "play failed");
                     self.emitter.notice(&format!("Could not play {}: {reason}", file_name(&path)));
                 }
             }
             EngineEvent::DevicesChanged => {} // `tick` compares the device list
             EngineEvent::EngineError(message) => {
+                self.forget_outstanding();
                 self.emitter.notice(&message);
                 self.engine_error = Some(message);
             }
@@ -257,7 +298,7 @@ impl Controller {
         }
         let now = self.clock.now();
         self.expire_starts(now);
-        self.flush_volume_saves(now);
+        self.flush_volume_saves(now, false);
         self.refresh_from_engine();
         self.flush(now);
     }
@@ -284,6 +325,7 @@ impl Controller {
         let snap = self.engine.snapshot();
         if snap.engine_dead && !self.engine_dead {
             self.engine_dead = true;
+            self.forget_outstanding();
             for t in self.tracks.values_mut() {
                 if matches!(t.phase, Phase::Starting { .. } | Phase::Playing { .. }) {
                     t.phase = Phase::Stopped;
