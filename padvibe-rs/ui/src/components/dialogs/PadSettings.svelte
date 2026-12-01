@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import {
     addFader, assignPadFader, clearPad, restartPad, seekPad, setPadBackground, setPadFilter,
     setPadLooping, setPadMidi, setPadOutput, setPadShortcut, skipPad, stopPad, updatePadVolume,
@@ -9,6 +10,7 @@
     formatHz, hzToPos, midiTriggerName, posToHz, shortcutFromEvent,
   } from '../../lib/dialogUtils';
   import { formatTime } from '../../lib/format';
+  import { throttleFrame } from '../../lib/throttle';
   import { state as appState, transport } from '../../lib/stores';
   import { padHue } from '../../lib/theme';
   import type { FilterType } from '../../lib/types';
@@ -48,6 +50,14 @@
   const fileName = $derived(p?.path?.split(/[\\/]/).pop() ?? '');
 
   // ---- playback ----
+  // Dragging fires input far faster than the audio thread needs; one IPC per frame, last value on release.
+  const sendVolume = throttleFrame((v: number) => act(updatePadVolume(i, v)));
+  const sendFilter = throttleFrame((type: FilterType, hz: number) => act(setPadFilter(i, type, hz)));
+  onDestroy(() => {
+    sendVolume.flush();
+    sendFilter.flush();
+  });
+
   let volumeDraft = $state<number | null>(null);
   const volume = $derived(volumeDraft ?? p?.volume ?? 1);
   let scrub = $state<number | null>(null);
@@ -239,9 +249,12 @@
             value={Math.round(volume * 100)}
             oninput={(e) => {
               volumeDraft = Number(e.currentTarget.value) / 100;
-              act(updatePadVolume(i, volumeDraft));
+              sendVolume(volumeDraft);
             }}
-            onchange={() => (volumeDraft = null)}
+            onchange={() => {
+              sendVolume.flush();
+              volumeDraft = null;
+            }}
           />
           {#if fader}
             <div class="d-note">
@@ -285,9 +298,12 @@
               value={hzToPos(hz)}
               oninput={(e) => {
                 freqDraft = posToHz(Number(e.currentTarget.value));
-                act(setPadFilter(i, p.filterType, freqDraft));
+                sendFilter(p.filterType, freqDraft);
               }}
-              onchange={() => (freqDraft = null)}
+              onchange={() => {
+                sendFilter.flush();
+                freqDraft = null;
+              }}
             />
             <span class="d-val freq">{formatHz(hz)}</span>
           </div>

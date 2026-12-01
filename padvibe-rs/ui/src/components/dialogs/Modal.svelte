@@ -33,7 +33,12 @@
     document.addEventListener('focusin', pullBack);
     return () => {
       document.removeEventListener('focusin', pullBack);
-      if (before?.isConnected) before.focus();
+      // After this teardown's flush: a dialog beneath is still [inert] until the host drops it,
+      // and an inert element cannot take focus. Leave focus alone if something else already has it.
+      queueMicrotask(() => {
+        const a = document.activeElement;
+        if ((!a || a === document.body) && before?.isConnected) before.focus();
+      });
     };
   });
 
@@ -110,7 +115,7 @@
     border: 1px solid var(--line2);
     border-radius: var(--r-dialog);
     background: var(--surface);
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    box-shadow: var(--shadow-dialog);
     font-size: 13px;
   }
   .d-dialog:focus {

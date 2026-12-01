@@ -46,7 +46,7 @@
       <ChannelStrip
         name={f.name}
         volume={f.volume}
-        cc={f.midiCc != null ? `CC${f.midiCc} · Ch1` : ''}
+        cc={f.midiCc != null ? `CC${f.midiCc}` : ''}
         meters={[{ channel: 'max', scale: live.has(f.id) ? 1 : 0 }]}
         onvolume={(v) => act(updateFaderVolume(i, v))}
         onname={() => openFader(i)}

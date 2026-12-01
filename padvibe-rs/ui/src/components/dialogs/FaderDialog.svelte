@@ -24,9 +24,14 @@
     bank?.pads.flatMap((p, n) => (p.faderId === id && p.state !== 'empty' ? [{ n, name: p.name }] : [])) ?? [],
   );
 
+  // Enter and the blur that follows it both land here; the state event that updates f.name is async.
+  let sent = '';
   function rename(value: string) {
     const name = value.trim();
-    if (f && name && name !== f.name) act(renameFader(f.id, name));
+    if (f && name && name !== f.name && name !== sent) {
+      sent = name;
+      act(renameFader(f.id, name));
+    }
   }
 
   async function remove() {
@@ -63,6 +68,7 @@
           onkeydown={(e) => {
             if (e.key === 'Enter' && !isComposing(e)) rename(e.currentTarget.value);
           }}
+          oninput={() => (sent = '')}
           onblur={(e) => rename(e.currentTarget.value)}
         />
       </div>
@@ -71,7 +77,7 @@
         label="MIDI control"
         hint="Move a knob or fader on your controller."
         target={{ target: 'fader', id: idx }}
-        assigned={f.midiCc != null ? `CC${f.midiCc} · Ch1` : ''}
+        assigned={f.midiCc != null ? `CC${f.midiCc}` : ''}
         onclear={() => act(setFaderMidi(f.id, null))}
       />
 

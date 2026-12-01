@@ -24,6 +24,9 @@
   --seg-on: #2a2d33;
   --playing-bg: #182923;
   --playing-wave-dim: rgba(61, 220, 132, 0.35);
+  --on-solid: #ffffff;
+  --shadow-dialog: 0 24px 60px rgba(0, 0, 0, 0.55);
+  --shadow-thumb: 0 1px 4px rgba(0, 0, 0, 0.5);
   /* pad hue color: hsl(var(--pad-hue) var(--pad-s) var(--pad-l)) */
   --pad-s: 72%;
   --pad-l: 66%;
@@ -54,6 +57,9 @@
   --seg-on: #ffffff;
   --playing-bg: #e7f5ee;
   --playing-wave-dim: rgba(15, 157, 88, 0.35);
+  --on-solid: #ffffff;
+  --shadow-dialog: 0 24px 60px rgba(20, 22, 26, 0.22);
+  --shadow-thumb: 0 1px 4px rgba(20, 22, 26, 0.3);
   --pad-s: 62%;
   --pad-l: 44%;
   --pad-dim-s: 55%;
@@ -84,6 +90,9 @@
     --seg-on: #ffffff;
     --playing-bg: #e7f5ee;
     --playing-wave-dim: rgba(15, 157, 88, 0.35);
+    --on-solid: #ffffff;
+    --shadow-dialog: 0 24px 60px rgba(20, 22, 26, 0.22);
+    --shadow-thumb: 0 1px 4px rgba(20, 22, 26, 0.3);
     --pad-s: 62%;
     --pad-l: 44%;
     --pad-dim-s: 55%;

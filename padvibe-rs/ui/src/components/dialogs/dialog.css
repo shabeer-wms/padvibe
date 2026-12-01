@@ -194,7 +194,7 @@
   padding: 0 18px;
   border: 0;
   background: var(--accent-solid);
-  color: #fff;
+  color: var(--on-solid);
   font-weight: 600;
 }
 .d-btn.primary:hover:not(:disabled) {
@@ -205,7 +205,7 @@
   padding: 0 18px;
   border: 0;
   background: var(--red);
-  color: #fff;
+  color: var(--on-solid);
   font-weight: 600;
 }
 .d-btn.danger:hover:not(:disabled) {
@@ -323,7 +323,7 @@
 }
 .d-switch[aria-checked='true']::after {
   left: 19px;
-  background: #fff;
+  background: var(--on-solid);
 }
 
 .d-range {
@@ -355,7 +355,7 @@
   border: 0;
   border-radius: 8px;
   background: var(--text);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-thumb);
 }
 .d-range::-moz-range-track {
   height: 4px;
@@ -368,7 +368,7 @@
   border: 0;
   border-radius: 8px;
   background: var(--text);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-thumb);
 }
 
 .d-input {

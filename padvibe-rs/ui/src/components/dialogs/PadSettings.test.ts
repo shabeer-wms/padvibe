@@ -1,6 +1,6 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { get } from 'svelte/store';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   confirm, dialog, dialogStack, openFader, openPadSettings, openSettings, prompt,
 } from '../../lib/dialogs';
@@ -16,7 +16,15 @@ const mountIt = (c: Parameters<typeof mount>[0], props?: Record<string, unknown>
   comps.push(mount(c, { target: document.body, props }));
   flushSync();
 };
+// A real engine refuses to focus an element inside [inert]; jsdom does not, which hid ordering bugs.
+const realFocus = HTMLElement.prototype.focus;
+beforeEach(() => {
+  vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function (this: HTMLElement, o?: FocusOptions) {
+    if (!this.closest('[inert]')) realFocus.call(this, o);
+  });
+});
 afterEach(() => {
+  vi.restoreAllMocks();
   comps.splice(0).forEach((c) => unmount(c));
   dialogStack.set([]);
   state.set(null);
@@ -387,6 +395,36 @@ describe('PadSettings', () => {
     await vi.waitFor(() => expect(t.lastArgs('set_pad_filter')).toMatchObject({ i: 0, filterType: 'none' }));
   });
 
+  it('slider_drags_send_at_most_one_call_per_frame_and_a_final_one_on_change', async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => frames.push(cb));
+    vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
+    const t = setup({}, snap({ filterType: 'lowpass', filterFrequency: 1000 }));
+    openPadSettings(0);
+    flushSync();
+    const vol = q<HTMLInputElement>('input[aria-label="Volume"]')!;
+    for (const v of [10, 20, 30, 40]) setInput(vol, v);
+    await later();
+    expect(calls(t, 'update_pad_volume')).toHaveLength(0);
+    frames.splice(0).forEach((cb) => cb(0)); // one frame: one call, with the newest value
+    await vi.waitFor(() => expect(calls(t, 'update_pad_volume')).toHaveLength(1));
+    expect(t.lastArgs('update_pad_volume')).toEqual({ i: 0, volume: 0.4 });
+    setInput(vol, 55);
+    setInput(vol, 60);
+    setInput(vol, 60, 'change'); // release: the last value goes out without waiting for a frame
+    await vi.waitFor(() => expect(calls(t, 'update_pad_volume')).toHaveLength(2));
+    expect(t.lastArgs('update_pad_volume')).toEqual({ i: 0, volume: 0.6 });
+    frames.splice(0).forEach((cb) => cb(0));
+    await later();
+    expect(calls(t, 'update_pad_volume')).toHaveLength(2); // nothing left over
+
+    const f = q<HTMLInputElement>('input[aria-label="Filter frequency"]')!;
+    for (const v of [100, 200, 300]) setInput(f, v);
+    setInput(f, 300, 'change');
+    await vi.waitFor(() => expect(calls(t, 'set_pad_filter')).toHaveLength(1));
+    expect(t.lastArgs('set_pad_filter')).toMatchObject({ i: 0, filterType: 'lowpass' });
+  });
+
   it('reset_restores_defaults_and_only_calls_what_differs', async () => {
     const t = setup({}, snap({ volume: 0.5, isLooping: true, faderId: 'f1', filterType: 'lowpass', filterFrequency: 900 }));
     openPadSettings(0);
@@ -457,7 +495,8 @@ describe('FaderDialog', () => {
     expect(chips.map((e) => e.textContent?.trim())).toEqual(['Applause', 'Rain']);
     expect(chips.every((e) => e.getAttribute('dir') === 'auto')).toBe(true);
 
-    expect(top().textContent).toContain('CC7 · Ch1');
+    expect(top().textContent).toContain('CC7');
+    expect(top().textContent).not.toContain('Ch1'); // the channel is not known, so it is not claimed
     await later();
     click(byText('button', 'Learn', top()));
     await vi.waitFor(() => expect(t.lastArgs('start_learn')).toEqual({ target: { target: 'fader', id: 0 } }));
@@ -472,6 +511,11 @@ describe('FaderDialog', () => {
     press({ key: 'Enter' }, name);
     await vi.waitFor(() => expect(t.lastArgs('rename_fader')).toEqual({ id: 'f1', name: 'Beds' }));
 
+    // Enter followed by the blur that comes with closing sends one rename, not two
+    name.dispatchEvent(new FocusEvent('blur'));
+    flushSync();
+    expect(calls(t, 'rename_fader')).toHaveLength(1);
+
     // delete with confirmation
     click(byText('button', 'Delete fader', top()));
     expect(qa('[role=dialog]')).toHaveLength(2);
@@ -484,6 +528,20 @@ describe('FaderDialog', () => {
     click(byText('button', 'Delete', top()));
     await vi.waitFor(() => expect(t.lastArgs('delete_fader')).toEqual({ id: 'f1' }));
     expect(q('[role=dialog]')).toBeNull();
+  });
+
+  it('ime_commit_enter_does_not_rename_the_fader_until_a_real_enter', async () => {
+    const t = setup();
+    openFader(0);
+    flushSync();
+    const name = q<HTMLInputElement>('input[aria-label="Fader name"]')!;
+    setInput(name, 'Beds');
+    press({ key: 'Enter', isComposing: true }, name);
+    press({ key: 'Enter', isComposing: false, keyCode: 229 }, name); // WebKit: Enter after compositionend
+    await later();
+    expect(calls(t, 'rename_fader')).toHaveLength(0);
+    press({ key: 'Enter' }, name);
+    await vi.waitFor(() => expect(t.lastArgs('rename_fader')).toEqual({ id: 'f1', name: 'Beds' }));
   });
 
   it('linked_chip_opens_that_pads_settings_and_empty_state_is_shown', () => {
@@ -595,6 +653,10 @@ describe('DialogHost', () => {
     expect(document.activeElement).toBe(input);
     setInput(input, 'xyz');
     press({ key: 'Enter', isComposing: true }, input); // an IME candidate commit is not a submit
+    press({ key: 'Enter', isComposing: false, keyCode: 229 }, input); // WebKit: Enter after compositionend
+    expect(q('[role=dialog]')).not.toBeNull();
+    press({ key: 'Escape', keyCode: 229 }, input); // nor is the Esc that cancels a composition
+    press({ key: 'Escape', isComposing: true }, input);
     expect(q('[role=dialog]')).not.toBeNull();
     press({ key: 'Enter' }, input);
     await expect(p).resolves.toBe('xyz');
@@ -666,8 +728,11 @@ describe('DialogHost', () => {
     expect(top().contains(document.activeElement)).toBe(true);
     (document.activeElement as HTMLElement).blur();
 
+    press({ key: 'Escape', keyCode: 229 }, document.body); // an IME's Esc is its own
+    expect(q('[role=dialog]')).not.toBeNull();
     press({ key: 'Escape' }, document.body); // Esc still works without focus inside
     expect(q('[role=dialog]')).toBeNull();
+    await later();
     expect(document.activeElement).toBe(outside);
   });
 
@@ -676,6 +741,8 @@ describe('DialogHost', () => {
     openPadSettings(0);
     flushSync();
     tab('Triggers');
+    const trigger = byText('[role=tab]', 'Triggers');
+    trigger.focus();
     const c = confirm('Sure?', 'x');
     flushSync();
     const [below] = qa('[role=dialog]');
@@ -683,6 +750,9 @@ describe('DialogHost', () => {
     expect(top().closest('[inert]')).toBeNull();
     press({ key: 'Escape' });
     await expect(c).resolves.toBe(false);
+    await later();
+    expect(below.closest('[inert]')).toBeNull();
+    expect(document.activeElement).toBe(trigger); // focus returns once the lower layer is live again
     expect(byText('[role=tab]', 'Triggers').getAttribute('aria-selected')).toBe('true'); // state kept
   });
 
