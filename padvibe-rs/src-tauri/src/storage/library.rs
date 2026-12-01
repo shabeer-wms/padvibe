@@ -63,7 +63,7 @@ impl Library {
         if !self.is_inside(p) || referenced.iter().any(|r| norm(r) == norm(p)) {
             return Ok(false);
         }
-        match std::fs::remove_file(p) {
+        match std::fs::remove_file(norm(p)) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
