@@ -1,7 +1,7 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { reactiveProps } from '../test/props.svelte';
-import { box, key, manualFrames, ptr, wheel } from '../test/faderEvents';
+import { box, doubleClick, key, manualFrames, ptr, wheel } from '../test/faderEvents';
 import FaderControl from './FaderControl.svelte';
 
 let comp: ReturnType<typeof mount> | undefined;
@@ -41,8 +41,10 @@ describe('FaderControl', () => {
     expect(el.getAttribute('aria-valuemax')).toBe('100');
     expect(el.getAttribute('aria-valuenow')).toBe('50');
     expect(el.getAttribute('aria-valuetext')).toBe('-18.1 dB');
-    expect(el.title).toBe('-18.1 dB');
     expect(el.tabIndex).toBe(0);
+    // the tooltip sits on a wrapper so a screen reader does not read the dB twice
+    expect(el.hasAttribute('title')).toBe(false);
+    expect(el.parentElement!.title).toBe('-18.1 dB');
   });
 
   it('silence_reads_minus_infinity', () => {
@@ -194,28 +196,45 @@ describe('FaderControl', () => {
     expect(el.getAttribute('aria-valuenow')).toBe('100');
   });
 
-  it('the_wheel_steps_one_percent_and_five_with_shift_only_while_focused_or_hovered', () => {
+  it('the_wheel_steps_one_percent_per_40_px_five_with_shift_and_prevents_page_scroll', () => {
     const { el, onvolume } = setup();
-    expect(wheel(el, -100).defaultPrevented).toBe(false); // neither focused nor hovered
+    expect(wheel(el, -40).defaultPrevented).toBe(true);
     frames.run();
-    expect(onvolume).not.toHaveBeenCalled();
-    el.focus();
-    const up = wheel(el, -100);
-    expect(up.defaultPrevented).toBe(true);
-    wheel(el, -100, { shiftKey: true });
+    expect(onvolume.mock.calls.at(-1)![0]).toBeCloseTo(0.51);
+    wheel(el, -40, { shiftKey: true });
     frames.run();
     expect(onvolume.mock.calls.at(-1)![0]).toBeCloseTo(0.56);
-    wheel(el, 100);
+    wheel(el, 40);
     frames.run();
     expect(onvolume.mock.calls.at(-1)![0]).toBeCloseTo(0.55);
   });
 
-  it('the_wheel_works_when_the_pointer_is_over_it', () => {
+  it('small_wheel_deltas_accumulate_into_steps_and_still_own_the_gesture', () => {
     const { el, onvolume } = setup();
-    vi.spyOn(el, 'matches').mockImplementation((s: string) => s === ':hover');
-    expect(wheel(el, -100).defaultPrevented).toBe(true);
+    for (let n = 0; n < 2; n++) expect(wheel(el, -15).defaultPrevented).toBe(true);
+    frames.run();
+    expect(onvolume).not.toHaveBeenCalled();
+    wheel(el, -15); // 45 px
     frames.run();
     expect(onvolume.mock.calls.at(-1)![0]).toBeCloseTo(0.51);
+  });
+
+  it('wheel_lines_count_as_40_px_and_one_event_moves_at_most_ten_percent', () => {
+    const { el, onvolume } = setup();
+    wheel(el, -1, { deltaMode: 1 });
+    frames.run();
+    expect(onvolume.mock.calls.at(-1)![0]).toBeCloseTo(0.51);
+    wheel(el, -100000);
+    frames.run();
+    expect(onvolume.mock.calls.at(-1)![0]).toBeCloseTo(0.61);
+  });
+
+  it('horizontal_scrolls_and_ctrl_wheel_zoom_are_left_to_the_page', () => {
+    const { el, onvolume } = setup();
+    expect(wheel(el, 10, { deltaX: 90 }).defaultPrevented).toBe(false);
+    expect(wheel(el, -100, { ctrlKey: true }).defaultPrevented).toBe(false);
+    frames.run();
+    expect(onvolume).not.toHaveBeenCalled();
   });
 
   it('reports_moves_that_did_not_come_from_this_control', () => {
@@ -230,5 +249,139 @@ describe('FaderControl', () => {
     props.value = 0.9;
     flushSync();
     expect(onexternal).toHaveBeenCalledTimes(1);
+  });
+
+  // ---- grabbing and clicking ----------------------------------------------------------------
+  // The fader is 200 px high with a 10 px thumb: at 0.5 the thumb centre is at y = 100, one percent is 1.9 px.
+
+  it('grabbing_the_thumb_off_centre_neither_moves_nor_sends_the_value', () => {
+    const { el, onvolume } = setup({ value: 0.5 });
+    ptr(el, 'pointerdown', 12, 103); // 3 px below the thumb centre, still on the thumb
+    expect(el.getAttribute('aria-valuenow')).toBe('50');
+    frames.run();
+    ptr(el, 'pointerup', 12, 103);
+    vi.advanceTimersByTime(2000);
+    frames.run();
+    expect(onvolume).not.toHaveBeenCalled();
+  });
+
+  it('after_an_off_centre_grab_the_drag_follows_pointer_deltas', () => {
+    const { el, onvolume } = setup({ value: 0.5 });
+    ptr(el, 'pointerdown', 12, 103);
+    ptr(el, 'pointermove', 12, 84); // 19 px up = 0.1
+    expect(el.getAttribute('aria-valuenow')).toBe('60');
+    ptr(el, 'pointerup', 12, 84);
+    expect(onvolume.mock.calls.at(-1)![0]).toBeCloseTo(0.6, 2);
+  });
+
+  it('grabbing_the_upper_edge_of_the_thumb_can_still_drag_to_unity', () => {
+    const { el, onvolume } = setup({ value: 0.5 });
+    ptr(el, 'pointerdown', 12, 96);
+    ptr(el, 'pointermove', 12, -20); // beyond the top
+    ptr(el, 'pointerup', 12, -20);
+    expect(onvolume.mock.calls.at(-1)![0]).toBe(1);
+  });
+
+  it('a_click_on_the_track_jumps_there_but_sends_only_after_the_double_click_interval', () => {
+    const { el, onvolume } = setup({ value: 1 });
+    ptr(el, 'pointerdown', 12, 100);
+    expect(el.getAttribute('aria-valuenow')).toBe('50'); // shown at once
+    frames.run();
+    expect(onvolume).not.toHaveBeenCalled(); // nothing on the press
+    ptr(el, 'pointerup', 12, 100);
+    expect(onvolume).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(500);
+    expect(onvolume.mock.calls).toEqual([[0.5]]);
+    vi.advanceTimersByTime(2000);
+    expect(el.getAttribute('aria-valuenow')).toBe('50'); // the held value is kept until the backend answers
+  });
+
+  it('a_full_double_click_in_the_middle_sends_only_the_reset_to_unity', () => {
+    const { el, onvolume } = setup({ value: 1 });
+    doubleClick(el, 12, 100); // pointerdown, pointerup, click, pointerdown, pointerup, click, dblclick
+    frames.run();
+    vi.advanceTimersByTime(2000);
+    frames.run();
+    expect(onvolume.mock.calls).toEqual([[1]]);
+    expect(el.getAttribute('aria-valuenow')).toBe('100');
+  });
+
+  it('a_drag_sends_on_release_at_once_and_does_not_wait_for_the_double_click_interval', () => {
+    const { el, onvolume } = setup({ value: 0.2 });
+    ptr(el, 'pointerdown', 12, 195);
+    ptr(el, 'pointermove', 12, 100);
+    ptr(el, 'pointerup', 12, 100);
+    expect(onvolume.mock.calls.at(-1)![0]).toBeCloseTo(0.5);
+  });
+
+  it('asks_for_pointer_capture_with_the_pointer_id', () => {
+    const { el } = setup();
+    const capture = vi.fn();
+    el.setPointerCapture = capture;
+    ptr(el, 'pointerdown', 12, 100, { pointerId: 7 });
+    expect(capture).toHaveBeenCalledWith(7);
+  });
+
+  it('a_second_pointer_is_ignored_while_the_first_one_drags', () => {
+    const { el, onvolume } = setup({ value: 0.5 });
+    ptr(el, 'pointerdown', 12, 100, { pointerId: 1 });
+    ptr(el, 'pointerdown', 12, 195, { pointerId: 2 }); // another finger
+    ptr(el, 'pointermove', 12, 195, { pointerId: 2 });
+    ptr(el, 'pointerup', 12, 195, { pointerId: 2 });
+    expect(el.getAttribute('aria-valuenow')).toBe('50');
+    ptr(el, 'pointermove', 12, 5, { pointerId: 1 });
+    ptr(el, 'pointerup', 12, 5, { pointerId: 1 });
+    expect(onvolume.mock.calls.at(-1)![0]).toBe(1);
+  });
+
+  it('pointercancel_ends_the_drag_keeping_what_was_sent_and_ignores_later_moves', () => {
+    const { el, onvolume } = setup({ value: 0.2 });
+    ptr(el, 'pointerdown', 12, 195);
+    ptr(el, 'pointermove', 12, 100);
+    ptr(el, 'pointercancel', 12, 100);
+    expect(onvolume.mock.calls.at(-1)![0]).toBeCloseTo(0.5);
+    expect(document.querySelector('.bubble')).toBeNull();
+    const n = onvolume.mock.calls.length;
+    ptr(el, 'pointermove', 12, 5);
+    frames.run();
+    expect(onvolume).toHaveBeenCalledTimes(n);
+  });
+
+  it('a_cancelled_press_that_only_jumped_sends_nothing', () => {
+    const { el, onvolume } = setup({ value: 0.5 });
+    ptr(el, 'pointerdown', 12, 195);
+    ptr(el, 'pointercancel', 12, 195);
+    vi.advanceTimersByTime(2000);
+    frames.run();
+    expect(onvolume).not.toHaveBeenCalled();
+    expect(el.getAttribute('aria-valuenow')).toBe('50');
+  });
+
+  it('losing_pointer_capture_ends_the_drag', () => {
+    const { el, onvolume } = setup({ value: 0.2 });
+    ptr(el, 'pointerdown', 12, 195);
+    ptr(el, 'pointermove', 12, 100);
+    ptr(el, 'lostpointercapture', 12, 100);
+    expect(onvolume.mock.calls.at(-1)![0]).toBeCloseTo(0.5);
+    expect(document.querySelector('.bubble')).toBeNull();
+  });
+
+  it('unmounting_mid_drag_sends_the_last_value', () => {
+    const { el, onvolume } = setup({ value: 0.2 });
+    ptr(el, 'pointerdown', 12, 195);
+    ptr(el, 'pointermove', 12, 100);
+    expect(onvolume).not.toHaveBeenCalled(); // still waiting for a frame
+    unmount(comp!);
+    comp = undefined;
+    expect(onvolume.mock.calls).toEqual([[expect.closeTo(0.5, 2)]]);
+  });
+
+  it('unmounting_with_a_click_waiting_for_the_double_click_interval_sends_it', () => {
+    const { el, onvolume } = setup({ value: 1 });
+    ptr(el, 'pointerdown', 12, 100);
+    ptr(el, 'pointerup', 12, 100);
+    unmount(comp!);
+    comp = undefined;
+    expect(onvolume.mock.calls).toEqual([[0.5]]);
   });
 });

@@ -41,11 +41,12 @@
   const db = $derived(formatDb(f.shown));
 </script>
 
+<!-- the tooltip is on the wrapper: a title on the slider itself would be read after aria-valuetext -->
+<div class="wrap {size}" title={db}>
 <div
-  class="vs {size}"
+  class="vs"
   role="slider"
   tabindex="0"
-  title={db}
   aria-label={label}
   aria-orientation="horizontal"
   aria-valuemin="0"
@@ -64,25 +65,30 @@
     {#if f.dragging}<span class="bubble" aria-hidden="true">{db}</span>{/if}
   </div>
 </div>
+</div>
 
 <style>
   /* Position is drawn with transforms only (no layout), so the ease is cheap and never reflows. */
-  .vs {
+  .wrap {
     --t: 16px;
     --h: 4px;
     position: relative;
     flex: 1;
     min-width: 0;
     height: 16px;
+  }
+  .wrap.sm {
+    --t: 12px;
+    --h: 3px;
+    min-width: 88px;
+  }
+  .vs {
+    position: absolute;
+    inset: 0;
     cursor: pointer;
     touch-action: none;
     user-select: none;
     border-radius: 2px;
-  }
-  .vs.sm {
-    --t: 12px;
-    --h: 3px;
-    min-width: 88px;
   }
   .vs:focus-visible {
     outline: 2px solid var(--accent);

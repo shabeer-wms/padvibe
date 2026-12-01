@@ -4,6 +4,7 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 // says, the drag shows a dB bubble and wins over MIDI, and a MIDI sweep is followed in many small steps.
 declare global {
   interface Window {
+    __volumeCalls: number[];
     __padvibeDemo: { midiCc(cc: number, v: number): void; midiSweep(cc: number, a: number, b: number, ms: number): Promise<void> };
   }
 }
@@ -86,8 +87,52 @@ test('the_fader_follows_a_midi_sweep_in_small_steps_and_the_mouse_wins_while_it_
   await page.waitForTimeout(150);
   expect(await now(fader)).toBe(held);
   await page.mouse.up();
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(900); // a click on the track is sent after the double-click interval
   expect(await now(fader)).toBe(held); // last writer wins: the press wrote its value after the CC
   await page.evaluate(() => window.__padvibeDemo.midiCc(9, 127)); // and MIDI moves it again, no lock-out
   await expect.poll(() => now(fader)).toBe(100);
+});
+
+/** Records the volumes sent to the engine (the demo's IPC) for a fader command. */
+const record = (page: Page, cmd: string) =>
+  page.evaluate((c) => {
+    type Internals = { invoke: (cmd: string, args?: { volume?: number }, ...r: unknown[]) => Promise<unknown> };
+    const w = window as unknown as { __TAURI_INTERNALS__: Internals };
+    const orig = w.__TAURI_INTERNALS__.invoke;
+    window.__volumeCalls = [];
+    w.__TAURI_INTERNALS__.invoke = (cmd, args, ...rest) => {
+      if (cmd === c) window.__volumeCalls.push(args!.volume!);
+      return orig.call(w.__TAURI_INTERNALS__, cmd, args, ...rest);
+    };
+  }, cmd);
+const sent = (page: Page) => page.evaluate(() => window.__volumeCalls);
+
+test('a_real_double_click_in_the_middle_resets_to_unity_without_dipping_the_level', async ({ page }) => {
+  await open(page);
+  const fader = page.getByRole('slider', { name: 'Music volume' });
+  await page.evaluate(() => window.__padvibeDemo.midiCc(7, 127));
+  await expect.poll(() => now(fader)).toBe(100);
+  await record(page, 'update_fader_volume');
+  const b = await box(fader);
+  await page.mouse.dblclick(b.x + 12, b.y + b.height / 2); // on the track, far from the thumb at the top
+  await page.waitForTimeout(900); // longer than the double-click interval and the 30 Hz state echo
+  expect(await sent(page)).toEqual([1]);
+  expect(await now(fader)).toBe(100);
+});
+
+test('grabbing_the_thumb_off_centre_does_not_nudge_the_value', async ({ page }) => {
+  await open(page);
+  const fader = page.getByRole('slider', { name: 'Music volume' });
+  await page.evaluate(() => window.__padvibeDemo.midiCc(7, 64));
+  await expect.poll(() => now(fader)).toBe(50);
+  await record(page, 'update_fader_volume');
+  const t = await box(fader.locator('.thumb'));
+  await page.mouse.move(t.x + 12, t.y + 1); // the top edge of the thumb
+  await page.mouse.down();
+  await page.waitForTimeout(100);
+  expect(await now(fader)).toBe(50);
+  await page.mouse.up();
+  await page.waitForTimeout(600);
+  expect(await sent(page)).toEqual([]);
+  expect(await now(fader)).toBe(50);
 });

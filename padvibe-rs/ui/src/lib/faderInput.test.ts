@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Drag, keyValue, pointerFraction, wheelValue } from './faderInput';
+import { Drag, WheelAccumulator, clamp01, keyValue, onThumb, pointerFraction, rawFraction, wheelPixels } from './faderInput';
 
 describe('pointerFraction', () => {
   it('maps_a_horizontal_pointer_so_the_thumb_centre_follows_it', () => {
@@ -54,16 +54,81 @@ describe('Drag', () => {
   });
 });
 
-describe('wheelValue', () => {
-  it('moves_one_percent_per_event_and_five_with_shift', () => {
-    expect(wheelValue(0.5, -100, false)).toBeCloseTo(0.51);
-    expect(wheelValue(0.5, 100, false)).toBeCloseTo(0.49);
-    expect(wheelValue(0.5, -100, true)).toBeCloseTo(0.55);
+describe('grabbing the thumb', () => {
+  it('rawFraction_is_not_clamped_so_a_drag_can_reach_the_ends_from_the_edge_of_the_thumb', () => {
+    expect(rawFraction(-5, 0, 100, 10, false)).toBeCloseTo(-10 / 90);
+    expect(rawFraction(300, 0, 100, 10, false)).toBeGreaterThan(1);
   });
-  it('clamps_and_ignores_a_zero_delta', () => {
-    expect(wheelValue(0.995, -1, false)).toBe(1);
-    expect(wheelValue(0.004, 1, false)).toBe(0);
-    expect(wheelValue(0.5, 0, false)).toBeNull();
+
+  it('onThumb_is_true_within_half_a_thumb_of_the_thumb_centre', () => {
+    // 100 long, 10 thumb: travel 90, value 0.5 -> centre at 50 -> thumb covers 45..55
+    expect(onThumb(rawFraction(50, 0, 100, 10, false), 0.5, 90, 10)).toBe(true);
+    expect(onThumb(rawFraction(54, 0, 100, 10, false), 0.5, 90, 10)).toBe(true);
+    expect(onThumb(rawFraction(56, 0, 100, 10, false), 0.5, 90, 10)).toBe(false);
+    expect(onThumb(rawFraction(44, 0, 100, 10, false), 0.5, 90, 10)).toBe(false);
+  });
+
+  it('an_off_centre_grab_keeps_the_value_and_drags_by_pointer_deltas', () => {
+    const f0 = rawFraction(54, 0, 100, 10, false); // 4 px right of the centre of a thumb at 0.5
+    const d = new Drag(0.5, f0, false, true);
+    expect(d.value).toBe(0.5);
+    expect(d.move(rawFraction(63, 0, 100, 10, false), false)).toBeCloseTo(0.6); // 9 px = 0.1 of 90
+    expect(d.move(rawFraction(54, 0, 100, 10, false), false)).toBeCloseTo(0.5);
+  });
+
+  it('grabbing_the_upper_edge_of_the_thumb_can_still_reach_the_top', () => {
+    const d = new Drag(0.5, rawFraction(54, 0, 100, 10, false), false, true);
+    expect(d.move(rawFraction(99, 0, 100, 10, false), false)).toBe(1);
+  });
+});
+
+describe('wheelPixels', () => {
+  it('passes_pixel_deltas_and_scales_lines_and_pages', () => {
+    expect(wheelPixels(0, -100, 0, false)).toBe(-100);
+    expect(wheelPixels(0, -3, 1, false)).toBe(-120);
+    expect(wheelPixels(0, 1, 2, false)).toBe(400);
+  });
+  it('ignores_horizontal_dominant_scrolls_and_empty_ones', () => {
+    expect(wheelPixels(80, 20, 0, false)).toBe(0);
+    expect(wheelPixels(0, 0, 0, false)).toBe(0);
+  });
+  it('shift_on_macos_moves_the_delta_to_x_which_still_counts', () => {
+    expect(wheelPixels(-100, 0, 0, true)).toBe(-100);
+    expect(wheelPixels(-100, 0, 0, false)).toBe(0);
+  });
+});
+
+describe('WheelAccumulator', () => {
+  it('moves_one_percent_per_40_px_and_five_with_shift_scrolling_up_raises', () => {
+    const w = new WheelAccumulator();
+    expect(w.push(-40, false)).toBeCloseTo(0.01);
+    expect(w.push(40, false)).toBeCloseTo(-0.01);
+    expect(w.push(-40, true)).toBeCloseTo(0.05);
+  });
+  it('accumulates_small_deltas_until_a_step_is_reached', () => {
+    const w = new WheelAccumulator();
+    expect(w.push(-15, false)).toBe(0);
+    expect(w.push(-15, false)).toBe(0);
+    expect(w.push(-15, false)).toBeCloseTo(0.01); // 45 px: one step, 5 px left over
+    expect(w.push(-35, false)).toBeCloseTo(0.01);
+  });
+  it('a_change_of_direction_drops_the_leftover', () => {
+    const w = new WheelAccumulator();
+    w.push(-30, false);
+    expect(w.push(30, false)).toBe(0); // not -0: 30 px the other way is not a step either
+  });
+  it('is_capped_at_ten_percent_per_event', () => {
+    const w = new WheelAccumulator();
+    expect(w.push(-10000, false)).toBeCloseTo(0.1);
+    expect(w.push(10000, true)).toBeCloseTo(-0.1);
+  });
+});
+
+describe('clamp01', () => {
+  it('is_nan_safe', () => {
+    expect(clamp01(NaN)).toBe(0);
+    expect(clamp01(2)).toBe(1);
+    expect(clamp01(-1)).toBe(0);
   });
 });
 

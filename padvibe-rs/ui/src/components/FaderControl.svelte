@@ -30,11 +30,12 @@
   const db = $derived(formatDb(f.shown));
 </script>
 
+<!-- the tooltip is on the wrapper: a title on the slider itself would be read after aria-valuetext -->
+<div class="wrap" title={db}>
 <div
   class="fader"
   role="slider"
   tabindex="0"
-  title={db}
   aria-label="{name} volume"
   aria-orientation="vertical"
   aria-valuemin="0"
@@ -51,13 +52,19 @@
     {#if f.dragging}<span class="bubble" aria-hidden="true">{db}</span>{/if}
   </div>
 </div>
+</div>
 
 <style>
   /* Position is drawn with transforms only (no layout), so the ease is cheap and never reflows. */
-  .fader {
+  .wrap {
     position: relative;
+    flex: none;
     width: 24px;
     height: 200px;
+  }
+  .fader {
+    position: absolute;
+    inset: 0;
     cursor: pointer;
     touch-action: none;
     user-select: none;

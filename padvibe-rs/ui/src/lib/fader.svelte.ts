@@ -1,9 +1,14 @@
 import { onDestroy, untrack } from 'svelte';
-import { Drag, clamp01, keyValue, pointerFraction, wheelValue } from './faderInput';
+import { Drag, WheelAccumulator, clamp01, keyValue, onThumb, rawFraction, wheelPixels } from './faderInput';
 import { throttleFrame } from './throttle';
 
 /** After a release or a key/wheel step the local value is kept until the backend has had time to echo it. */
 const HOLD_MS = 300;
+/**
+ * A click on the track (no drag) is sent only after this long: a double-click resets to unity and
+ * must not send the click position first (a double-click mid-fader would dip the level).
+ */
+const DBLCLICK_MS = 400;
 
 export interface FaderOptions {
   /** The value from outside (a state snapshot), as a position 0..1. */
@@ -33,20 +38,28 @@ export function createFader(o: FaderOptions) {
 
   const send = throttleFrame(o.onvolume);
   let holdTimer: ReturnType<typeof setTimeout> | undefined;
+  let deferred: ReturnType<typeof setTimeout> | undefined;
   const hold = () => {
     clearTimeout(holdTimer);
     holdTimer = setTimeout(() => {
       if (!dragging) draft = null;
     }, HOLD_MS);
   };
-  const step = (v: number, now = false) => {
-    draft = v;
+  /** Send a value (a newer one replaces a click that was waiting for the double-click interval). */
+  const emit = (v: number, now = false) => {
+    clearTimeout(deferred);
+    deferred = undefined;
     send(v);
     if (now) send.flush();
+  };
+  const step = (v: number, now = false) => {
+    draft = v;
+    emit(v, now);
     hold();
   };
   onDestroy(() => {
     clearTimeout(holdTimer);
+    if (deferred !== undefined && draft !== null) emit(draft);
     send.flush();
   });
 
@@ -71,41 +84,75 @@ export function createFader(o: FaderOptions) {
 
   function action(node: HTMLElement) {
     let drag: Drag | null = null;
-    const frac = (e: MouseEvent) => {
+    let pointer: number | undefined;
+    let jumped = false; // the press landed on the track and moved the value
+    let moved = false; // the pointer changed the value since the press
+    const wheelAcc = new WheelAccumulator();
+    const where = (e: MouseEvent) => {
       const r = node.getBoundingClientRect();
-      return o.vertical
-        ? pointerFraction(e.clientY, r.top, r.height, o.thumb, true)
-        : pointerFraction(e.clientX, r.left, r.width, o.thumb, false);
+      const size = o.vertical ? r.height : r.width;
+      return {
+        frac: o.vertical
+          ? rawFraction(e.clientY, r.top, size, o.thumb, true)
+          : rawFraction(e.clientX, r.left, size, o.thumb, false),
+        travel: size - o.thumb,
+      };
     };
+
     const down = (e: PointerEvent) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || drag) return; // a second finger or button is ignored until the first ends
       node.setPointerCapture?.(e.pointerId);
+      pointer = e.pointerId;
       clearTimeout(holdTimer);
-      drag = new Drag(shown, frac(e), e.shiftKey);
+      const { frac, travel } = where(e);
+      // On the thumb (or with Shift) the value stays and the drag is relative: no jump, nothing sent.
+      const grab = e.shiftKey || onThumb(frac, shown, travel, o.thumb);
+      drag = new Drag(shown, frac, e.shiftKey, grab);
+      jumped = !grab;
+      moved = false;
       dragging = true;
       draft = drag.value;
-      send(draft);
     };
     const move = (e: PointerEvent) => {
-      if (!drag) return;
-      draft = drag.move(frac(e), e.shiftKey);
-      send(draft);
+      if (!drag || e.pointerId !== pointer) return;
+      const v = drag.move(where(e).frac, e.shiftKey);
+      if (v === draft) return;
+      draft = v;
+      moved = true;
+      emit(v);
     };
-    const up = (e: PointerEvent) => {
-      if (!drag) return;
-      if (e.type === 'pointerup') draft = drag.move(frac(e), e.shiftKey);
+    const finish = (e: PointerEvent, cancelled: boolean) => {
+      if (!drag || e.pointerId !== pointer) return;
+      if (e.type === 'pointerup') move(e);
       drag = null;
       dragging = false;
-      send(draft!);
-      send.flush();
-      hold();
+      if (moved) {
+        emit(draft!, true);
+        hold();
+      } else if (jumped && !cancelled) {
+        // Wait out a possible double-click, which resets to unity without this value in between.
+        deferred = setTimeout(() => {
+          deferred = undefined;
+          emit(draft!, true);
+          hold();
+        }, DBLCLICK_MS);
+      } else {
+        if (cancelled) draft = null;
+        else hold();
+      }
     };
+    const up = (e: PointerEvent) => finish(e, false);
+    const cancel = (e: PointerEvent) => finish(e, true);
+
+    // The browser only sends wheel events to the control under the pointer, so no hover test is
+    // needed. Horizontal scrolls and ctrl+wheel (zoom) are left to the page.
     const wheel = (e: WheelEvent) => {
-      if (drag || !(node.matches(':hover') || node.contains(document.activeElement))) return;
-      const v = wheelValue(shown, e.deltaY || e.deltaX, e.shiftKey);
-      if (v === null) return;
+      if (drag || e.ctrlKey || e.metaKey) return;
+      const px = wheelPixels(e.deltaX, e.deltaY, e.deltaMode, e.shiftKey);
+      if (!px) return;
       e.preventDefault();
-      step(v);
+      const d = wheelAcc.push(px, e.shiftKey);
+      if (d) step(clamp01(Math.round((shown + d) * 100) / 100));
     };
     const keydown = (e: KeyboardEvent) => {
       if (e.altKey || e.ctrlKey || e.metaKey) return;
@@ -117,18 +164,21 @@ export function createFader(o: FaderOptions) {
     };
     const dbl = () => step(1, true);
 
-    node.addEventListener('pointerdown', down);
-    node.addEventListener('pointermove', move);
-    node.addEventListener('pointerup', up);
-    node.addEventListener('pointercancel', up);
-    node.addEventListener('wheel', wheel, { passive: false });
-    node.addEventListener('keydown', keydown);
-    node.addEventListener('dblclick', dbl);
+    const listeners: [string, EventListener][] = [
+      ['pointerdown', down as EventListener],
+      ['pointermove', move as EventListener],
+      ['pointerup', up as EventListener],
+      ['pointercancel', cancel as EventListener],
+      ['lostpointercapture', cancel as EventListener],
+      ['keydown', keydown as EventListener],
+      ['dblclick', dbl],
+    ];
+    for (const [t, f] of listeners) node.addEventListener(t, f);
+    node.addEventListener('wheel', wheel as EventListener, { passive: false });
     return {
       destroy() {
-        for (const [t, f] of [['pointerdown', down], ['pointermove', move], ['pointerup', up], ['pointercancel', up], ['keydown', keydown], ['dblclick', dbl]] as const)
-          node.removeEventListener(t, f as EventListener);
-        node.removeEventListener('wheel', wheel);
+        for (const [t, f] of listeners) node.removeEventListener(t, f);
+        node.removeEventListener('wheel', wheel as EventListener);
       },
     };
   }

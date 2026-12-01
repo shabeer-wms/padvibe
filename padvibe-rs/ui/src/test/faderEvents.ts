@@ -5,8 +5,27 @@ export function box(el: Element, w: number, h: number) {
   el.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: w, bottom: h, width: w, height: h, toJSON() {} }) as DOMRect;
 }
 /** jsdom may lack PointerEvent; a MouseEvent with the pointer type carries what the controls read. */
-export function ptr(el: Element, type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel', x: number, y: number, init: MouseEventInit = {}) {
-  el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y, ...init }));
+export function ptr(
+  el: Element,
+  type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel' | 'lostpointercapture',
+  x: number,
+  y: number,
+  init: MouseEventInit & { pointerId?: number } = {},
+) {
+  const { pointerId = 1, ...mouse } = init;
+  const e = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y, ...mouse });
+  Object.defineProperty(e, 'pointerId', { value: pointerId });
+  el.dispatchEvent(e);
+  flushSync();
+}
+/** A real double-click on a point: the events a browser fires, in order. */
+export function doubleClick(el: Element, x: number, y: number) {
+  for (let n = 0; n < 2; n++) {
+    ptr(el, 'pointerdown', x, y);
+    ptr(el, 'pointerup', x, y);
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: x, clientY: y, detail: n + 1 }));
+  }
+  el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, clientX: x, clientY: y, detail: 2 }));
   flushSync();
 }
 export function key(el: Element, k: string, init: KeyboardEventInit = {}) {

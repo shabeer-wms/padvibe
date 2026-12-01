@@ -1,7 +1,7 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { reactiveProps } from '../test/props.svelte';
-import { box, key, manualFrames, ptr } from '../test/faderEvents';
+import { box, doubleClick, key, manualFrames, ptr } from '../test/faderEvents';
 import VolumeSlider from './VolumeSlider.svelte';
 
 let comp: ReturnType<typeof mount> | undefined;
@@ -35,7 +35,25 @@ describe('VolumeSlider', () => {
     expect(el.getAttribute('aria-orientation')).toBe('horizontal');
     expect(el.getAttribute('aria-valuenow')).toBe('50');
     expect(el.getAttribute('aria-valuetext')).toBe('-18.1 dB');
-    expect(el.title).toBe('-18.1 dB');
+    expect(el.hasAttribute('title')).toBe(false);
+    expect(el.parentElement!.title).toBe('-18.1 dB');
+  });
+
+  it('an_off_centre_grab_of_the_thumb_does_not_move_the_value', () => {
+    const { el, onvolume } = setup(); // 16 px thumb, travel 100: at 0.5 the thumb centre is at x = 58
+    ptr(el, 'pointerdown', 63, 8);
+    expect(el.getAttribute('aria-valuenow')).toBe('50');
+    ptr(el, 'pointermove', 73, 8); // 10 px = 0.1
+    ptr(el, 'pointerup', 73, 8);
+    expect(onvolume.mock.calls.at(-1)![0]).toBeCloseTo(0.6, 2);
+  });
+
+  it('a_double_click_on_the_track_sends_only_the_reset', () => {
+    const { el, onvolume } = setup({ value: 1 });
+    doubleClick(el, 20, 8);
+    frames.run();
+    vi.advanceTimersByTime(2000);
+    expect(onvolume.mock.calls).toEqual([[1]]);
   });
 
   it('drag_math_uses_the_thumb_travel_and_calls_once_per_frame_with_a_final_call', () => {

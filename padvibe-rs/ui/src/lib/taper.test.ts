@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatDb, gainToPosition, positionToDb, positionToGain } from './taper';
+import { clamp01, formatDb, gainToPosition, positionToDb, positionToGain } from './taper';
 
 describe('audio taper (same values as the Rust core)', () => {
   it.each([
@@ -10,6 +10,10 @@ describe('audio taper (same values as the Rust core)', () => {
     [0.25, 0.015625],
     [0, 0],
   ])('position_%s_has_gain_%s', (p, g) => expect(positionToGain(p)).toBeCloseTo(g, 9));
+
+  it('clamp01_is_the_one_nan_safe_helper', () => {
+    expect([clamp01(NaN), clamp01(-3), clamp01(0.4), clamp01(9)]).toEqual([0, 0, 0.4, 1]);
+  });
 
   it('clamps_and_survives_NaN', () => {
     expect(positionToGain(NaN)).toBe(0);
