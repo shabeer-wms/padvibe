@@ -1,3 +1,4 @@
+pub mod api;
 pub mod logging;
 pub mod midi;
 pub mod model;
