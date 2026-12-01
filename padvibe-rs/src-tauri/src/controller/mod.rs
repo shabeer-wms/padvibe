@@ -20,11 +20,17 @@ use crate::audio::taper;
 use crate::clock::Clock;
 use crate::model::{Fader, Pad, PadGroup, Settings};
 use crate::snapshot::*;
+use crate::storage::library::Library;
 use crate::storage::{Storage, StorageError};
 use crate::timer::{self, TimerVoice, Urgency};
 
 pub use crate::snapshot::PadState;
 
+mod banks;
+mod devices;
+mod faders;
+mod library;
+mod pads;
 mod playback;
 
 /// A start the engine has not confirmed by then is cancelled.
@@ -38,19 +44,33 @@ const STATE_EVERY: Duration = Duration::from_nanos(1_000_000_000 / 30);
 const TRANSPORT_EVERY: Duration = Duration::from_millis(50);
 const SLOW_DEVICE: &str = "Audio device is slow to respond";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `Display` is the message the UI shows verbatim.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CtlError {
+    /// A pad, bank or fader index (or fader id) that does not exist.
     InvalidIndex,
-    /// A non-finite number where a volume, fraction or offset was expected.
+    /// A non-finite or out-of-range number.
     InvalidValue,
+    /// The file name of a file that is not mp3, wav, ogg or flac.
+    UnsupportedFile(String),
+    /// The file name of a source file that does not exist.
+    MissingFile(String),
+    ShortcutTaken { key: String, pad: String },
+    LastPad,
+    LastBank,
 }
 
 impl std::fmt::Display for CtlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            CtlError::InvalidIndex => "Invalid index",
-            CtlError::InvalidValue => "Invalid value",
-        })
+        match self {
+            CtlError::InvalidIndex => f.write_str("Invalid index"),
+            CtlError::InvalidValue => f.write_str("Invalid value"),
+            CtlError::UnsupportedFile(name) => write!(f, "Unsupported file type: {name}"),
+            CtlError::MissingFile(name) => write!(f, "File not found: {name}"),
+            CtlError::ShortcutTaken { key, pad } => write!(f, "Key {key} is already used by {pad}"),
+            CtlError::LastPad => f.write_str("A bank keeps at least one pad"),
+            CtlError::LastBank => f.write_str("The last bank cannot be deleted"),
+        }
     }
 }
 
@@ -122,6 +142,11 @@ fn file_name(path: &str) -> String {
     Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
 }
 
+/// Moves (or with `None`, drops) every `(bank, pad)` key after a pad or bank was removed.
+fn reindex<V>(map: &mut HashMap<(usize, usize), V>, f: impl Fn(usize, usize) -> Option<(usize, usize)>) {
+    *map = std::mem::take(map).into_iter().filter_map(|((b, p), v)| f(b, p).map(|k| (k, v))).collect();
+}
+
 fn since(now: Instant, then: Option<Instant>) -> Duration {
     then.map_or(Duration::MAX, |t| now.saturating_duration_since(t))
 }
@@ -147,8 +172,15 @@ pub struct Controller {
     engine_dead: bool,
     engine_error: Option<String>,
     switch_guard_until: Option<Instant>,
-    // ponytail: keyed by (bank, pad) index; Task 12 must drop entries when it removes pads or banks.
+    /// Keyed by (bank, pad) index: `reindex` keeps them right when pads or banks are removed.
     volume_saves: HashMap<(usize, usize), VolumeSave>,
+    fader_saves: HashMap<String, VolumeSave>,
+    library: Option<Library>,
+    /// A global device choice waiting out its debounce.
+    pending_device: Option<(Option<String>, Instant)>,
+    /// Per-pad device choices waiting out their debounce, keyed like `volume_saves`.
+    pending_outputs: HashMap<(usize, usize), (Option<String>, Instant)>,
+    upgrade_notice_sent: bool,
 
     midi_devices: Vec<MidiDeviceView>,
     http: PortStatus,
@@ -201,6 +233,11 @@ impl Controller {
             engine_error: None,
             switch_guard_until: None,
             volume_saves: HashMap::new(),
+            fader_saves: HashMap::new(),
+            library: None,
+            pending_device: None,
+            pending_outputs: HashMap::new(),
+            upgrade_notice_sent: false,
             midi_devices: Vec::new(),
             http: PortStatus::Running,
             timer_socket: PortStatus::Running,

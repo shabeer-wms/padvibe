@@ -138,7 +138,7 @@ impl Controller {
         self.dirty = true;
     }
 
-    /// Stops all audio and shows bank `i`; plays are ignored for the next 100 ms.
+    /// Stops all audio and shows bank `i` (sanitized); plays are ignored for the next 100 ms.
     pub fn switch_tab(&mut self, i: usize) -> CtlResult {
         if i >= self.groups.len() {
             return Err(CtlError::InvalidIndex);
@@ -146,6 +146,8 @@ impl Controller {
         self.stop_all();
         self.active = i;
         self.switch_guard_until = Some(self.clock.now() + SWITCH_GUARD);
+        self.sanitize_current_bank();
+        self.predecode_current_bank();
         Ok(())
     }
 
@@ -187,16 +189,36 @@ impl Controller {
         for (bank, i) in due {
             self.save_pad(bank, i);
         }
+        let due: Vec<String> =
+            self.fader_saves.iter_mut().filter_map(|(id, s)| s.due(now, force).then(|| id.clone())).collect();
+        for id in due {
+            self.save_fader(&id);
+        }
     }
 
     /// A failed write is logged and shown, never silently lost.
+    pub(super) fn saved(&self, what: &str, r: Result<(), StorageError>) {
+        if let Err(e) = r {
+            tracing::error!(error = %e, "saving {what} failed");
+            self.emitter.notice(&format!("Could not save: {e}"));
+        }
+    }
+
     pub(super) fn save_pad(&self, bank: usize, i: usize) {
         let Some(g) = self.groups.get(bank) else { return };
         let Some(pad) = g.pads.get(i) else { return };
-        if let Err(e) = self.storage.save_pad(&g.id, i, pad) {
-            tracing::error!(error = %e, "saving a pad failed");
-            self.emitter.notice(&format!("Could not save: {e}"));
-        }
+        self.saved("a pad", self.storage.save_pad(&g.id, i, pad));
+    }
+
+    /// The bank row and all its pads (removed pads' rows go too).
+    pub(super) fn save_group(&self, bank: usize) {
+        let Some(g) = self.groups.get(bank) else { return };
+        self.saved("a bank", self.storage.save_group(g, bank));
+    }
+
+    pub(super) fn save_fader(&self, id: &str) {
+        let Some(f) = self.faders.iter().find(|f| f.id == id) else { return };
+        self.saved("a fader", self.storage.save_fader(f));
     }
 
     /// Persists every throttled volume now (the app calls this on shutdown).
@@ -299,6 +321,7 @@ impl Controller {
         let now = self.clock.now();
         self.expire_starts(now);
         self.flush_volume_saves(now, false);
+        self.apply_device_changes(now);
         self.refresh_from_engine();
         self.flush(now);
     }

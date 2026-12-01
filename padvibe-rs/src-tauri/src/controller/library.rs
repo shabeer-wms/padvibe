@@ -1,0 +1,123 @@
+//! Files on pads and the app's audio library (`pads_audio`): assign, clear, release, sanitize.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use super::*;
+
+const AUDIO_EXTENSIONS: [&str; 4] = ["mp3", "wav", "ogg", "flac"];
+
+fn path_string(p: &Path) -> String {
+    // ponytail: lossy for non-UTF-8 paths (macOS paths are UTF-8); the pad model stores strings.
+    p.to_string_lossy().into_owned()
+}
+
+impl Controller {
+    /// The app's audio library; the loaded bank is sanitized against it at once.
+    pub fn set_library(&mut self, library: Library) {
+        self.library = Some(library);
+        self.sanitize_current_bank();
+        self.predecode_current_bank();
+    }
+
+    /// Validates mp3/wav/ogg/flac, copies the file into the library (a library file is used in
+    /// place) and frees the replaced file if no pad uses it any more.
+    pub fn assign_file(&mut self, i: usize, src: &Path) -> CtlResult {
+        self.pad(i)?;
+        let name = file_name(&path_string(src));
+        let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase());
+        if !ext.is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.as_str())) {
+            return Err(CtlError::UnsupportedFile(name));
+        }
+        if !src.is_file() {
+            return Err(CtlError::MissingFile(name));
+        }
+        let path = path_string(&self.import(src));
+        let mut old = None;
+        self.edit_pad(i, |p| old = p.path.replace(path.clone()))?;
+        if let Some(old) = old.filter(|o| *o != path) {
+            self.release(&old);
+        }
+        Ok(())
+    }
+
+    /// Stops the pad's path and resets the pad, keeping its name and color.
+    pub fn clear_pad(&mut self, i: usize) -> CtlResult {
+        self.stop_pad(i)?;
+        let old = self.groups[self.active].pads[i].path.clone();
+        self.edit_pad(i, |p| *p = Pad { name: std::mem::take(&mut p.name), color: p.color, ..Pad::default() })?;
+        if let Some(old) = old {
+            self.release(&old);
+        }
+        Ok(())
+    }
+
+    /// Copies `src` into the library unless it is already there; a failed copy uses it in place.
+    fn import(&self, src: &Path) -> PathBuf {
+        match &self.library {
+            Some(lib) if !lib.is_inside(src) => lib.import(src).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, src = %src.display(), "copy into the library failed; using the file in place");
+                src.to_path_buf()
+            }),
+            _ => src.to_path_buf(),
+        }
+    }
+
+    /// Once no pad uses `path`: stops and evicts it, forgets its bookkeeping and deletes its
+    /// library copy (files outside the library are never deleted).
+    pub(super) fn release(&mut self, path: &str) {
+        if self.is_referenced(path) {
+            return;
+        }
+        self.engine.unload(path);
+        self.tracks.remove(path);
+        let Some(lib) = &self.library else { return };
+        let referenced: HashSet<PathBuf> =
+            self.groups.iter().flat_map(|g| &g.pads).filter_map(|p| p.path.as_ref().map(PathBuf::from)).collect();
+        if let Err(e) = lib.remove_if_unreferenced(Path::new(path), &referenced) {
+            tracing::warn!(error = %e, %path, "deleting a library file failed");
+        }
+    }
+
+    /// For the active bank: a missing file is relocated by basename in the library or cleared;
+    /// a file outside the library is copied in. Runs on load and on tab switch.
+    pub fn sanitize_current_bank(&mut self) {
+        let Some(lib) = &self.library else { return };
+        let mut copied: HashMap<String, String> = HashMap::new();
+        let mut changed = Vec::new();
+        for (i, pad) in self.groups[self.active].pads.iter().enumerate() {
+            let Some(old) = &pad.path else { continue };
+            let p = Path::new(old);
+            let new = if !p.exists() {
+                lib.relocate(p).map(|n| path_string(&n))
+            } else if !lib.is_inside(p) {
+                let n = copied.entry(old.clone()).or_insert_with(|| match lib.import(p) {
+                    Ok(n) => path_string(&n),
+                    Err(e) => {
+                        tracing::warn!(error = %e, path = %old, "copy into the library failed; keeping the original");
+                        old.clone()
+                    }
+                });
+                Some(n.clone())
+            } else {
+                continue;
+            };
+            if new.as_ref() != Some(old) {
+                tracing::info!(path = %old, new = ?new, "sanitized a pad path");
+                changed.push((i, old.clone(), new));
+            }
+        }
+        for (i, old, new) in changed {
+            self.groups[self.active].pads[i].path = new;
+            self.save_pad(self.active, i);
+            self.forget_if_unreferenced(&old);
+            self.dirty = true;
+        }
+    }
+
+    /// Warms the engine's decode cache for the active bank's files.
+    pub fn predecode_current_bank(&mut self) {
+        // TODO(engine gap): `EngineHandle` has no preload command yet. When it gains one that decodes
+        // on the engine thread without blocking commands, send the active bank's paths here.
+    }
+}
