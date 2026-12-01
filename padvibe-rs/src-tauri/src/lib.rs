@@ -1,4 +1,5 @@
 pub mod logging;
+pub mod midi;
 pub mod model;
 pub mod paths;
 pub mod storage;
