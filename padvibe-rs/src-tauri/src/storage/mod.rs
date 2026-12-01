@@ -2,7 +2,7 @@ mod migrate;
 
 use crate::model::{Fader, FilterType, Pad, PadGroup, Settings, ThemeMode};
 use rusqlite::types::FromSql;
-use rusqlite::{Connection, Row};
+use rusqlite::{params, Connection, Row, Transaction};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
@@ -135,6 +135,113 @@ impl Storage {
             midi_device_name: map.get("midiDeviceName").cloned(),
         })
     }
+
+    /// Upserts the group row and all its pads in one transaction; pads past the end are removed.
+    pub fn save_group(&self, group: &PadGroup, position: usize) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO pad_groups (id, name, position) VALUES (?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, position = excluded.position",
+            params![group.id, group.name, position as i64],
+        )?;
+        for (idx, pad) in group.pads.iter().enumerate() {
+            upsert_pad(&tx, &group.id, idx, pad)?;
+        }
+        tx.execute("DELETE FROM pads WHERE group_id = ? AND idx >= ?", params![group.id, group.pads.len() as i64])?;
+        Ok(tx.commit()?)
+    }
+
+    /// Updates only the row keyed by `(group_id, idx)`, inserting it if absent.
+    pub fn save_pad(&self, group_id: &str, idx: usize, pad: &Pad) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        upsert_pad(&tx, group_id, idx, pad)?;
+        Ok(tx.commit()?)
+    }
+
+    /// Pads go with the group through the foreign key cascade.
+    pub fn delete_group(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM pad_groups WHERE id = ?", [id])?;
+        Ok(())
+    }
+
+    pub fn save_fader(&self, f: &Fader) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO faders (id, name, volume, midi_cc) VALUES (?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, volume = excluded.volume, midi_cc = excluded.midi_cc",
+            params![f.id, f.name, f.volume, f.midi_cc],
+        )?;
+        Ok(())
+    }
+
+    /// Unlinks the fader's pads (they keep their volume) and removes it, atomically.
+    pub fn delete_fader(&self, id: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("UPDATE pads SET fader_id = NULL WHERE fader_id = ?", [id])?;
+        tx.execute("DELETE FROM faders WHERE id = ?", [id])?;
+        Ok(tx.commit()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        upsert_setting(&self.conn, key, value)
+    }
+
+    /// Writes every key in the string formats Flutter used, so a downgrade still reads them.
+    /// Unset optional values remove their key.
+    pub fn save_settings(&self, s: &Settings) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let optional = [
+            ("selectedAudioDeviceId", s.selected_audio_device_id.map(|v| v.to_string())),
+            ("selectedAudioDeviceName", s.selected_audio_device_name.clone()),
+            ("midiDeviceName", s.midi_device_name.clone()),
+        ];
+        for (key, value) in optional {
+            match value {
+                Some(v) => upsert_setting(&tx, key, &v)?,
+                None => {
+                    tx.execute("DELETE FROM settings WHERE key = ?", [key])?;
+                }
+            }
+        }
+        upsert_setting(&tx, "remoteEndpointUrl", &s.remote_endpoint_url)?;
+        upsert_setting(&tx, "webhookIntervalMs", &s.webhook_interval_ms.to_string())?;
+        upsert_setting(&tx, "gridColumns", &s.grid_columns.to_string())?;
+        upsert_setting(&tx, "themeMode", s.theme_mode.as_db())?;
+        Ok(tx.commit()?)
+    }
+
+    /// Makes every later write on this connection fail (SQLITE_READONLY); for tests.
+    #[doc(hidden)]
+    pub fn force_query_only(&self) -> Result<()> {
+        Ok(self.conn.pragma_update(None, "query_only", true)?)
+    }
+}
+
+fn upsert_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+fn upsert_pad(tx: &Transaction, group_id: &str, idx: usize, p: &Pad) -> rusqlite::Result<()> {
+    let channels = p.output_channels.as_ref().map(|c| serde_json::to_string(c).expect("int list serializes"));
+    tx.prepare_cached(
+        "INSERT INTO pads (group_id, idx, name, color, path, is_looping, keyboard_shortcut, midi_note, volume,
+                           is_background, fader_id, device_id, device_name, output_channels, filter_type, filter_frequency)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(group_id, idx) DO UPDATE SET
+            name = excluded.name, color = excluded.color, path = excluded.path, is_looping = excluded.is_looping,
+            keyboard_shortcut = excluded.keyboard_shortcut, midi_note = excluded.midi_note, volume = excluded.volume,
+            is_background = excluded.is_background, fader_id = excluded.fader_id, device_id = excluded.device_id,
+            device_name = excluded.device_name, output_channels = excluded.output_channels,
+            filter_type = excluded.filter_type, filter_frequency = excluded.filter_frequency",
+    )?
+    .execute(params![
+        group_id, idx as i64, p.name, p.color, p.path, p.is_looping, p.keyboard_shortcut, p.midi_note, p.volume,
+        p.is_background, p.fader_id, p.device_id, p.device_name, channels, p.filter_type.as_db(), p.filter_frequency
+    ])?;
+    Ok(())
 }
 
 /// Column value, or None for NULL and for a value of the wrong type (bad data never errors).
