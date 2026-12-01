@@ -1,0 +1,149 @@
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_PAD_COLOR: i64 = 0xFFB0BEC5;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FilterType {
+    #[default]
+    None,
+    LowPass,
+    HighPass,
+}
+
+impl FilterType {
+    /// Unknown strings fall back to `None`.
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "lowpass" => Self::LowPass,
+            "highpass" => Self::HighPass,
+            _ => Self::None,
+        }
+    }
+
+    pub fn as_db(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::LowPass => "lowpass",
+            Self::HighPass => "highpass",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Pad {
+    pub name: String,
+    pub path: Option<String>,
+    pub color: Option<i64>,
+    pub is_looping: bool,
+    pub keyboard_shortcut: Option<String>,
+    pub midi_note: Option<i64>,
+    pub volume: f64,
+    pub is_background: bool,
+    pub fader_id: Option<String>,
+    pub device_id: Option<i64>,
+    pub device_name: Option<String>,
+    pub output_channels: Option<Vec<u32>>,
+    pub filter_type: FilterType,
+    pub filter_frequency: f64,
+}
+
+impl Default for Pad {
+    fn default() -> Self {
+        Pad {
+            name: "Pad".into(),
+            path: None,
+            color: Some(DEFAULT_PAD_COLOR),
+            is_looping: false,
+            keyboard_shortcut: None,
+            midi_note: None,
+            volume: 1.0,
+            is_background: false,
+            fader_id: None,
+            device_id: None,
+            device_name: None,
+            output_channels: None,
+            filter_type: FilterType::None,
+            filter_frequency: 20000.0,
+        }
+    }
+}
+
+impl Pad {
+    /// The `n`th pad of a new group (`Pad n`).
+    pub fn empty(n: usize) -> Pad {
+        Pad { name: format!("Pad {n}"), ..Pad::default() }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PadGroup {
+    pub id: String,
+    pub name: String,
+    pub pads: Vec<Pad>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Fader {
+    pub id: String,
+    pub name: String,
+    pub volume: f64,
+    pub midi_cc: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    /// The `ThemeMode.dark` strings Flutter stored; anything unknown is `System`.
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "ThemeMode.light" => Self::Light,
+            "ThemeMode.dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub fn as_db(self) -> &'static str {
+        match self {
+            Self::System => "ThemeMode.system",
+            Self::Light => "ThemeMode.light",
+            Self::Dark => "ThemeMode.dark",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub selected_audio_device_id: Option<i64>,
+    pub selected_audio_device_name: Option<String>,
+    pub remote_endpoint_url: String,
+    pub webhook_interval_ms: u64,
+    pub grid_columns: u8,
+    pub theme_mode: ThemeMode,
+    pub midi_device_name: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            selected_audio_device_id: None,
+            selected_audio_device_name: None,
+            remote_endpoint_url: String::new(),
+            webhook_interval_ms: 1000,
+            grid_columns: 5,
+            theme_mode: ThemeMode::System,
+            midi_device_name: None,
+        }
+    }
+}
