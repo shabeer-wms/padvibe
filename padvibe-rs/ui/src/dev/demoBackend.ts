@@ -184,7 +184,13 @@ const handlers: Record<string, (a: any) => unknown> = {
   set_pad_midi: ({ i, id }) => { cur()[i].midiNote = id; },
   set_pad_output: ({ i, device, channels }) => Object.assign(cur()[i], { deviceName: device, outputChannels: channels }),
   set_pad_filter: ({ i, filterType, hz }) => Object.assign(cur()[i], { filterType, filterFrequency: hz }),
-  assign_pad_fader: ({ i, fader }) => { cur()[i].faderId = fader; },
+  // A linked pad takes the fader's volume, as in the core.
+  assign_pad_fader: ({ i, fader }) => {
+    const p = cur()[i];
+    p.faderId = fader;
+    const f = snap.faders.find((x) => x.id === fader);
+    if (f) p.volume = f.volume;
+  },
   rename_fader: ({ id, name }) => { snap.faders.find((f) => f.id === id)!.name = name; },
   delete_fader: ({ id }) => {
     snap.faders = snap.faders.filter((f) => f.id !== id);

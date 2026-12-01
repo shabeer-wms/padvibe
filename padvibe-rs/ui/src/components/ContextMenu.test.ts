@@ -52,3 +52,176 @@ describe('ContextMenu', () => {
     expect(underClicks).toHaveBeenCalledOnce();
   });
 });
+
+// ---- rich items, keyboard and submenu ----------------------------------------------------------
+
+const key = (el: Element, k: string, init: KeyboardEventInit = {}) => {
+  el.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init }));
+  flushSync();
+};
+const focusedLabel = () => document.activeElement?.textContent?.trim();
+const menus = () => [...document.body.querySelectorAll<HTMLElement>('[role=menu]')];
+const labels = (root: ParentNode = document.body) =>
+  [...root.querySelectorAll('[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio]')].map((e) => e.textContent?.trim());
+
+function rich(extra: Partial<Parameters<typeof mount>[1]['props'] & object> = {}) {
+  const calls: string[] = [];
+  const onclose = vi.fn();
+  const sub = [
+    { label: 'None', onselect: () => calls.push('none'), checked: false, radio: true },
+    { label: 'Music', onselect: () => calls.push('music'), checked: true, radio: true },
+  ];
+  const items = [
+    { label: 'Play', hint: 'W', onselect: () => calls.push('play') },
+    { label: 'Stop', onselect: () => calls.push('stop'), disabled: true },
+    { kind: 'separator' as const },
+    { label: 'Loop', checked: true, onselect: () => calls.push('loop') },
+    { label: 'Volume', kind: 'slider' as const, value: 0.5, onchange: (v: number) => calls.push(`vol ${v}`), oncommit: () => calls.push('commit') },
+    { label: 'Mixer fader', kind: 'submenu' as const, items: sub },
+    { kind: 'separator' as const },
+    { label: 'Remove pad', danger: true, onselect: () => calls.push('remove') },
+  ];
+  const opener = document.createElement('button');
+  document.body.append(opener);
+  opener.focus();
+  comp = mount(ContextMenu, { target: document.body, props: { x: 5, y: 5, items, onclose, ...extra } });
+  flushSync();
+  return { calls, onclose, opener, root: menus()[0] };
+}
+
+describe('ContextMenu rich items', () => {
+  it('renders_roles_check_marks_separators_hints_and_disabled_state', () => {
+    const { root } = rich();
+    expect(root.querySelectorAll('[role=separator]')).toHaveLength(2);
+    const loop = root.querySelector('[role=menuitemcheckbox]')!;
+    expect(loop.getAttribute('aria-checked')).toBe('true');
+    const stop = [...root.querySelectorAll('[role=menuitem]')].find((e) => e.textContent?.trim() === 'Stop') as HTMLButtonElement;
+    expect(stop.disabled).toBe(true);
+    expect(stop.getAttribute('aria-disabled')).toBe('true');
+    expect(root.querySelector('.hint')!.textContent).toBe('W');
+    expect(root.querySelector('.danger')!.textContent?.trim()).toBe('Remove pad');
+    const slider = root.querySelector<HTMLInputElement>('input[type=range]')!;
+    expect(slider.getAttribute('aria-label')).toBe('Volume');
+    expect(slider.value).toBe('50');
+    expect(root.querySelector('.vol .val')!.textContent).toBe('50%');
+    const trigger = root.querySelector('[aria-haspopup=menu]')!;
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(menus()).toHaveLength(1);
+  });
+
+  it('selecting_an_item_runs_it_and_closes_the_menu', () => {
+    const { calls, onclose, root } = rich();
+    (root.querySelector('[role=menuitem]') as HTMLElement).click();
+    expect(calls).toEqual(['play']);
+    expect(onclose).toHaveBeenCalledOnce();
+  });
+
+  it('arrow_keys_home_end_move_focus_and_skip_disabled_rows_and_wrap', () => {
+    const { root } = rich();
+    expect(focusedLabel()).toContain('Play');
+    key(root, 'ArrowDown');
+    expect(document.activeElement?.getAttribute('aria-checked')).toBe('true'); // Stop is disabled: on to Loop
+    key(root, 'ArrowDown');
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Volume');
+    key(root, 'ArrowDown');
+    expect(focusedLabel()).toContain('Mixer fader');
+    key(root, 'End');
+    expect(focusedLabel()).toBe('Remove pad');
+    key(root, 'ArrowDown');
+    expect(focusedLabel()).toContain('Play');
+    key(root, 'ArrowUp');
+    expect(focusedLabel()).toBe('Remove pad');
+    key(root, 'Home');
+    expect(focusedLabel()).toContain('Play');
+  });
+
+  it('escape_closes_and_returns_focus_to_the_opener', () => {
+    const { onclose, opener, root } = rich();
+    expect(document.activeElement).not.toBe(opener);
+    key(root, 'Escape');
+    expect(onclose).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it('focus_returns_to_a_given_element_instead_of_the_one_focused_at_open', () => {
+    const target = document.createElement('button');
+    document.body.append(target);
+    const { root } = rich({ returnTo: () => target });
+    key(root, 'Escape');
+    expect(document.activeElement).toBe(target);
+  });
+
+  it('the_volume_slider_applies_live_and_keeps_the_menu_open_until_released', () => {
+    const { calls, onclose, root } = rich();
+    const slider = root.querySelector<HTMLInputElement>('input[type=range]')!;
+    slider.value = '65';
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(calls).toEqual(['vol 0.65']);
+    expect(root.querySelector('.vol .val')!.textContent).toBe('65%');
+    slider.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(calls).toEqual(['vol 0.65', 'commit']);
+    expect(onclose).not.toHaveBeenCalled();
+    expect(slider.step).toBe('5'); // arrow keys move it by 5 %
+  });
+
+  it('up_and_down_leave_the_slider_for_the_neighbouring_rows', () => {
+    const { calls, root } = rich();
+    const slider = root.querySelector<HTMLInputElement>('input[type=range]')!;
+    slider.focus();
+    key(slider, 'ArrowUp');
+    expect(focusedLabel()).toBe('Loop');
+    expect(calls).toEqual([]);
+  });
+
+  it('right_arrow_opens_the_submenu_left_and_escape_close_only_it', () => {
+    const { onclose, root } = rich();
+    const trigger = root.querySelector<HTMLElement>('[aria-haspopup=menu]')!;
+    trigger.focus();
+    key(trigger, 'ArrowRight');
+    expect(menus()).toHaveLength(2);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(focusedLabel()).toBe('None');
+    key(document.activeElement!, 'ArrowDown');
+    expect(focusedLabel()).toContain('Music');
+    expect(document.activeElement?.getAttribute('role')).toBe('menuitemradio');
+    expect(document.activeElement?.getAttribute('aria-checked')).toBe('true');
+    key(document.activeElement!, 'ArrowLeft');
+    expect(menus()).toHaveLength(1);
+    expect(document.activeElement).toBe(trigger);
+    expect(onclose).not.toHaveBeenCalled();
+
+    key(trigger, 'ArrowRight');
+    key(document.activeElement!, 'Escape');
+    expect(menus()).toHaveLength(1);
+    expect(document.activeElement).toBe(trigger);
+    expect(onclose).not.toHaveBeenCalled();
+  });
+
+  it('submenu_opens_on_hover_and_click_and_picking_an_entry_closes_everything', () => {
+    const { calls, onclose, root } = rich();
+    const trigger = root.querySelector<HTMLElement>('[aria-haspopup=menu]')!;
+    trigger.dispatchEvent(new MouseEvent('mouseenter'));
+    flushSync();
+    expect(menus()).toHaveLength(2);
+    // hovering a plain row closes it again
+    root.querySelector('[role=menuitem]')!.dispatchEvent(new MouseEvent('mouseenter'));
+    flushSync();
+    expect(menus()).toHaveLength(1);
+    trigger.click();
+    flushSync();
+    expect(menus()).toHaveLength(2);
+    expect(labels(menus()[1])).toEqual(['None', 'Music']);
+    (menus()[1].querySelector('[role=menuitemradio]') as HTMLElement).click();
+    expect(calls).toEqual(['none']);
+    expect(onclose).toHaveBeenCalledOnce();
+  });
+
+  it('a_pointer_press_inside_the_submenu_is_not_an_outside_click', () => {
+    const { onclose, root } = rich();
+    root.querySelector<HTMLElement>('[aria-haspopup=menu]')!.click();
+    flushSync();
+    pointerdown(menus()[1].querySelector('button')!);
+    expect(onclose).not.toHaveBeenCalled();
+  });
+});

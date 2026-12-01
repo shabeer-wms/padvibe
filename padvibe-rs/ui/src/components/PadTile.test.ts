@@ -5,6 +5,7 @@ import { emptyPad, pad, SCRIPT_NAMES } from '../test/fixtures';
 import type { PadView } from '../lib/types';
 import { get } from 'svelte/store';
 import { notices, state } from '../lib/stores';
+import type { StateSnapshot } from '../lib/types';
 import PadTile from './PadTile.svelte';
 
 let comp: ReturnType<typeof mount> | undefined;
@@ -258,28 +259,153 @@ describe('PadTile', () => {
     expect(q('input[type=range]')).toBeNull();
   });
 
-  // ---- context menu ------------------------------------------------------------------------------
+  // ---- context menu quick options ----------------------------------------------------------------
 
   const openMenu = (i = 3) => {
     q(`[data-pad="${i}"]`)!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 }));
     flushSync();
   };
-  const row = (l: string) =>
-    [...document.body.querySelectorAll<HTMLButtonElement>('[role=menuitem]')].find((e) => e.textContent?.trim() === l)!;
+  const rows = () =>
+    [...document.body.querySelectorAll('[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio]')];
+  const label = (e: Element) => e.querySelector('.lbl')!.textContent;
+  const row = (l: string) => rows().find((e) => label(e) === l) as HTMLElement;
+  const menuLayout = () =>
+    [...document.body.querySelector('[role=menu]')!.children].map((c) =>
+      c.getAttribute('role') === 'separator' ? '---' : c.classList.contains('vol') ? 'Volume' : label(c),
+    );
 
-  it('menu_lists_file_actions_and_remove_pad', () => {
-    tile(pad());
+  it('menu_for_a_stopped_pad_lists_transport_toggles_volume_fader_file_and_danger_groups', () => {
+    tile(pad({ keyboardShortcut: 'w' }));
     openMenu();
-    const items = [...document.body.querySelectorAll('[role=menuitem]')].map((e) => e.textContent?.trim());
-    expect(items).toEqual(['Replace file', 'Rename', 'Pad settings', 'Clear pad', 'Remove pad']);
+    expect(menuLayout()).toEqual([
+      'Play', 'Restart', 'Stop', '---',
+      'Loop', 'Background pad', 'Volume', 'Mixer fader', '---',
+      'Replace file', 'Rename', 'Pad settings…', '---',
+      'Remove pad', 'Clear pad',
+    ]);
+    expect(row('Play').querySelector('.hint')!.textContent).toBe('W');
+    expect((row('Stop') as HTMLButtonElement).disabled).toBe(true);
     expect(row('Remove pad').classList.contains('danger')).toBe(true);
+    expect(row('Clear pad').classList.contains('danger')).toBe(true);
   });
 
-  it('remove_pad_asks_for_confirmation_then_calls_remove_pad', async () => {
+  it('menu_for_a_playing_pad_says_pause_and_enables_stop', () => {
+    tile(pad({ state: 'playing', positionSeconds: 3 }));
+    openMenu();
+    expect(menuLayout()[0]).toBe('Pause');
+    expect((row('Stop') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('menu_for_an_empty_pad_has_only_assign_rename_settings_and_remove', () => {
+    tile(emptyPad());
+    openMenu();
+    expect(menuLayout()).toEqual(['Assign file', 'Rename', 'Pad settings…', '---', 'Remove pad']);
+    expect((row('Rename') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('menu_check_marks_follow_loop_and_background', () => {
+    tile(pad({ isLooping: true, isBackground: false }));
+    openMenu();
+    expect(row('Loop').getAttribute('role')).toBe('menuitemcheckbox');
+    expect(row('Loop').getAttribute('aria-checked')).toBe('true');
+    expect(row('Background pad').getAttribute('aria-checked')).toBe('false');
+    expect(row('Loop').querySelector('.mark svg')).not.toBeNull();
+    expect(row('Background pad').querySelector('.mark svg')).toBeNull();
+  });
+
+  it.each([
+    ['Play', 'play_pad', { i: 3 }, {}],
+    ['Pause', 'play_pad', { i: 3 }, { state: 'playing' }],
+    ['Restart', 'restart_pad', { i: 3 }, {}],
+    ['Stop', 'stop_pad', { i: 3 }, { state: 'playing' }],
+    ['Loop', 'set_pad_looping', { i: 3, on: true }, { isLooping: false }],
+    ['Loop', 'set_pad_looping', { i: 3, on: false }, { isLooping: true }],
+    ['Background pad', 'set_pad_background', { i: 3, on: true }, {}],
+    ['Background pad', 'set_pad_background', { i: 3, on: false }, { isBackground: true }],
+  ] as const)('menu_%s_calls_%s', async (name, cmd, args, over) => {
     const tauri = mockTauri({ get_waveform: [] });
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    comp = mount(PadTile, { target: document.body, props: { pad: pad(over as Partial<PadView>), index: 3 } });
+    flushSync();
+    openMenu();
+    row(name).click();
+    flushSync();
+    await vi.waitFor(() => expect(tauri.lastArgs(cmd)).toEqual(args));
+    expect(q('[role=menu]')).toBeNull(); // closes after an action
+  });
+
+  it('menu_volume_applies_live_throttled_per_frame_with_a_final_call_and_stays_open', async () => {
+    const tauri = mockTauri({ get_waveform: [] });
+    comp = mount(PadTile, { target: document.body, props: { pad: pad({ volume: 0.8 }), index: 3 } });
+    flushSync();
+    openMenu();
+    const slider = q<HTMLInputElement>('[role=menu] input[type=range]')!;
+    expect(slider.value).toBe('80');
+    const move = (v: number) => {
+      slider.value = String(v);
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const vols = () => tauri.calls.filter((c) => c.cmd === 'update_pad_volume').map((c) => c.args);
+    move(70);
+    move(60);
+    move(50); // three moves in a frame
+    expect(vols()).toEqual([]);
+    await frame();
+    await vi.waitFor(() => expect(vols()).toEqual([{ i: 3, volume: 0.5 }]));
+    move(35);
+    slider.dispatchEvent(new Event('change', { bubbles: true })); // release flushes at once
+    await vi.waitFor(() => expect(vols().at(-1)).toEqual({ i: 3, volume: 0.35 }));
+    expect(q('[role=menu]')).not.toBeNull();
+  });
+
+  it('menu_mixer_fader_submenu_lists_none_faders_and_new_fader_and_assigns', async () => {
+    const tauri = mockTauri({ get_waveform: [], add_fader: 'f9' });
+    state.set({ faders: [{ id: 'f1', name: 'Music', volume: 1, midiCc: null }, { id: 'f2', name: 'Voice', volume: 1, midiCc: null }] } as unknown as StateSnapshot);
+    comp = mount(PadTile, { target: document.body, props: { pad: pad({ faderId: 'f2' }), index: 3 } });
+    flushSync();
+    openMenu();
+    row('Mixer fader').click();
+    flushSync();
+    const sub = document.body.querySelectorAll('[role=menu]')[1];
+    const entries = [...sub.querySelectorAll('[role^=menuitem]')];
+    expect(entries.map(label)).toEqual(['None', 'Music', 'Voice', 'New fader…']);
+    expect(entries.map((e) => e.getAttribute('aria-checked'))).toEqual(['false', 'false', 'true', null]);
+    (entries[1] as HTMLElement).click();
+    await vi.waitFor(() => expect(tauri.lastArgs('assign_pad_fader')).toEqual({ i: 3, fader: 'f1' }));
+
+    openMenu();
+    row('Mixer fader').click();
+    flushSync();
+    ([...document.body.querySelectorAll('[role=menu]')[1].querySelectorAll('[role^=menuitem]')][0] as HTMLElement).click();
+    await vi.waitFor(() => expect(tauri.lastArgs('assign_pad_fader')).toEqual({ i: 3, fader: null }));
+  });
+
+  it('menu_new_fader_prompts_then_creates_and_assigns', async () => {
+    const tauri = mockTauri({ get_waveform: [], add_fader: 'f9' });
+    state.set({ faders: [] } as unknown as StateSnapshot);
+    vi.spyOn(window, 'prompt').mockReturnValue(' Ambience ');
     comp = mount(PadTile, { target: document.body, props: { pad: pad(), index: 3 } });
     flushSync();
+    openMenu();
+    row('Mixer fader').click();
+    flushSync();
+    row('New fader…').click();
+    await vi.waitFor(() => expect(tauri.lastArgs('add_fader')).toEqual({ name: 'Ambience' }));
+    await vi.waitFor(() => expect(tauri.lastArgs('assign_pad_fader')).toEqual({ i: 3, fader: 'f9' }));
+  });
+
+  it('menu_file_group_and_danger_group_actions', async () => {
+    const tauri = mockTauri({ get_waveform: [], 'plugin:dialog|open': '/new/file.wav' });
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    comp = mount(PadTile, { target: document.body, props: { pad: pad({ name: 'Bell' }), index: 3 } });
+    flushSync();
+    openMenu();
+    row('Replace file').click();
+    await vi.waitFor(() => expect(tauri.lastArgs('assign_file')).toEqual({ i: 3, path: '/new/file.wav' }));
+
+    openMenu();
+    row('Clear pad').click();
+    await vi.waitFor(() => expect(tauri.lastArgs('clear_pad')).toEqual({ i: 3 }));
+
     openMenu();
     row('Remove pad').click();
     await vi.waitFor(() => expect(tauri.lastArgs('remove_pad')).toEqual({ i: 3 }));
@@ -302,6 +428,84 @@ describe('PadTile', () => {
     comp = mount(PadTile, { target: document.body, props: { pad: pad(), index: 0, canRemove: false } });
     flushSync();
     openMenu(0);
-    expect(row('Remove pad').disabled).toBe(true);
+    expect((row('Remove pad') as HTMLButtonElement).disabled).toBe(true);
+    expect(row('Remove pad').getAttribute('aria-disabled')).toBe('true');
   });
+
+  it('escape_closes_the_menu_and_returns_focus_to_the_tile', () => {
+    tile(pad());
+    openMenu();
+    expect(q('[role=menu]')).not.toBeNull();
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    flushSync();
+    expect(q('[role=menu]')).toBeNull();
+    expect(document.activeElement).toBe(q('.hit'));
+  });
+
+  it('inline_rename_enter_saves_empty_cancels', async () => {
+    const tauri = mockTauri({ get_waveform: [] });
+    comp = mount(PadTile, { target: document.body, props: { pad: pad(), index: 5 } });
+    flushSync();
+    const rename = async () => {
+      q('[data-pad]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+      flushSync();
+      [...document.body.querySelectorAll<HTMLElement>('[role=menuitem]')].find((e) => e.textContent?.trim() === 'Rename')!.click();
+      flushSync();
+      return q<HTMLInputElement>('input.rename')!;
+    };
+    let input = await rename();
+    expect(input.getAttribute('dir')).toBe('auto');
+    input.value = '  സ്വാഗതം ';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    flushSync();
+    await vi.waitFor(() => expect(tauri.lastArgs('rename_pad')).toEqual({ i: 5, name: 'സ്വാഗതം' }));
+    expect(q('input.rename')).toBeNull();
+
+    const before = tauri.calls.length;
+    input = await rename();
+    input.value = '   ';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    flushSync();
+    expect(q('input.rename')).toBeNull();
+    expect(tauri.calls.length).toBe(before);
+
+    input = await rename();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    flushSync();
+    expect(q('input.rename')).toBeNull();
+    expect(tauri.calls.length).toBe(before);
+  });
+
+  it('ime_enter_in_the_rename_input_does_not_commit', async () => {
+    const tauri = mockTauri({ get_waveform: [] });
+    comp = mount(PadTile, { target: document.body, props: { pad: pad(), index: 5 } });
+    flushSync();
+    q('[data-pad]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+    flushSync();
+    [...document.body.querySelectorAll<HTMLElement>('[role=menuitem]')].find((e) => e.textContent?.trim() === 'Rename')!.click();
+    flushSync();
+    const input = q<HTMLInputElement>('input.rename')!;
+    input.value = 'സ്വാ';
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }));
+    const legacy = new KeyboardEvent('keydown', { key: 'Process', bubbles: true });
+    Object.defineProperty(legacy, 'keyCode', { value: 229 });
+    input.dispatchEvent(legacy);
+    flushSync();
+    expect(q('input.rename')).not.toBeNull();
+    expect(tauri.calls.some((c) => c.cmd === 'rename_pad')).toBe(false);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await vi.waitFor(() => expect(tauri.lastArgs('rename_pad')).toEqual({ i: 5, name: 'സ്വാ' }));
+  });
+
+  it('a_failing_file_picker_shows_a_toast', async () => {
+    mockTauri({ 'plugin:dialog|open': () => { throw new Error('dialog unavailable'); } });
+    notices.set([]);
+    comp = mount(PadTile, { target: document.body, props: { pad: emptyPad(), index: 1 } });
+    flushSync();
+    q('.hit')!.click();
+    await vi.waitFor(() => expect(get(notices).map((n) => n.text)).toEqual(['dialog unavailable']));
+  });
+
 });

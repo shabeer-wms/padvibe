@@ -4,17 +4,20 @@
 </script>
 
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import {
-    assignFile, clearPad, playPad, removePad, renamePad, restartPad, seekPad, skipPad, stopPad,
+    addFader, assignFile, assignPadFader, clearPad, playPad, removePad, renamePad, restartPad,
+    seekPad, setPadBackground, setPadLooping, skipPad, stopPad, updatePadVolume,
   } from '../lib/api';
   import { act } from '../lib/act';
-  import { confirm, openPadSettings, pickAudioFile } from '../lib/dialogs';
+  import { confirm, openPadSettings, pickAudioFile, prompt } from '../lib/dialogs';
   import { formatTime } from '../lib/format';
   import { isComposing } from '../lib/keyboard';
-  import { pushNotice } from '../lib/stores';
+  import { pushNotice, state as appState } from '../lib/stores';
+  import { throttleFrame } from '../lib/throttle';
   import { padHue } from '../lib/theme';
   import type { PadView } from '../lib/types';
-  import ContextMenu from './ContextMenu.svelte';
+  import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import SeekBar from './SeekBar.svelte';
   import TileTransport from './TileTransport.svelte';
   import WaveformCanvas from './WaveformCanvas.svelte';
@@ -32,6 +35,7 @@
   let focused = $state(false);
   let renaming = $state(false);
   let menu = $state<{ x: number; y: number } | null>(null);
+  let tileEl: HTMLElement;
   let peaks = $state<number[] | null>(null);
   let renameInput = $state<HTMLInputElement>();
 
@@ -106,17 +110,70 @@
     );
     if (ok) act(removePad(index));
   }
+  function newFader() {
+    prompt('New fader', '', 'Add').then((value) => {
+      const name = value?.trim();
+      if (name) act(addFader(name).then((id) => assignPadFader(index, id)));
+    });
+  }
 
-  const menuItems = $derived([
-    { label: empty ? 'Assign file' : 'Replace file', onselect: assign },
-    { label: 'Rename', onselect: () => (renaming = true), disabled: empty },
-    { label: 'Pad settings', onselect: () => openPadSettings(index) },
-    { label: 'Clear pad', onselect: clear, disabled: empty, danger: true },
-    { label: 'Remove pad', onselect: remove, danger: true, disabled: !canRemove },
-  ]);
+  // One IPC per frame while the menu's volume slider moves, the last value on release or close.
+  const sendVolume = throttleFrame((v: number) => act(updatePadVolume(index, v)));
+  onDestroy(() => sendVolume.flush());
+
+  const faders = $derived($appState?.faders ?? []);
+
+  const menuItems = $derived.by((): MenuItem[] => {
+    const sep: MenuItem = { kind: 'separator' };
+    const file: MenuItem[] = [
+      { label: empty ? 'Assign file' : 'Replace file', onselect: assign },
+      { label: 'Rename', onselect: () => (renaming = true), disabled: empty },
+      { label: 'Pad settings…', onselect: () => openPadSettings(index) },
+    ];
+    const rm: MenuItem = { label: 'Remove pad', onselect: remove, danger: true, disabled: !canRemove };
+    if (empty) return [...file, sep, rm];
+    return [
+      {
+        label: pad.state === 'playing' ? 'Pause' : 'Play',
+        hint: pad.keyboardShortcut?.toUpperCase(),
+        onselect: () => act(playPad(index)),
+      },
+      { label: 'Restart', onselect: () => act(restartPad(index)) },
+      { label: 'Stop', onselect: () => act(stopPad(index)), disabled: pad.state === 'stopped' },
+      sep,
+      { label: 'Loop', checked: pad.isLooping, onselect: () => act(setPadLooping(index, !pad.isLooping)) },
+      {
+        label: 'Background pad',
+        checked: pad.isBackground,
+        onselect: () => act(setPadBackground(index, !pad.isBackground)),
+      },
+      { kind: 'slider', label: 'Volume', value: pad.volume, onchange: sendVolume, oncommit: () => sendVolume.flush() },
+      {
+        kind: 'submenu',
+        label: 'Mixer fader',
+        items: [
+          { label: 'None', checked: !pad.faderId, radio: true, onselect: () => act(assignPadFader(index, null)) },
+          ...faders.map((f): MenuItem => ({
+            label: f.name,
+            checked: pad.faderId === f.id,
+            radio: true,
+            onselect: () => act(assignPadFader(index, f.id)),
+          })),
+          { kind: 'separator' },
+          { label: 'New fader…', onselect: newFader },
+        ],
+      },
+      sep,
+      ...file,
+      sep,
+      rm,
+      { label: 'Clear pad', onselect: clear, danger: true },
+    ];
+  });
 </script>
 
 <div
+  bind:this={tileEl}
   class="tile {pad.state}"
   data-pad={index}
   style:--h={padHue(pad.color ?? index)}
@@ -210,6 +267,7 @@
       y={menu.y}
       items={menuItems}
       onclose={() => (menu = null)}
+      returnTo={() => tileEl.querySelector<HTMLElement>('.hit')}
     />
   {/if}
 </div>

@@ -44,4 +44,11 @@ describe('demo backend pads', () => {
     await expect(invoke('remove_pad', { i: 0 })).rejects.toThrow(/last pad/i);
     expect(await pads()).toHaveLength(1);
   });
+
+  it('assigning_a_fader_takes_its_volume', async () => {
+    await invoke('switch_tab', { i: 0 });
+    await invoke('assign_pad_fader', { i: 0, fader: 'f2' });
+    const s = await invoke<StateSnapshot>('get_state');
+    expect(s.banks[0].pads[0]).toMatchObject({ faderId: 'f2', volume: s.faders.find((f) => f.id === 'f2')!.volume });
+  });
 });
