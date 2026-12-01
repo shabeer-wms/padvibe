@@ -1,0 +1,114 @@
+/* Palette ported from the design canvas (Main.dc.html renderVals).
+   Dark is the default; [data-theme] forces a mode, and with no attribute
+   (Settings: System) the light block follows prefers-color-scheme. */
+:root,
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0e0f11;
+  --surface: #141518;
+  --raised: #1a1c20;
+  --line: #23262b;
+  --line2: #2e3238;
+  --text: #e8eaed;
+  --sec: #9aa0a9;
+  --ter: #7c838e;
+  --accent: #8b7dff;
+  --accent-solid: #6c5ce7;
+  --green: #3ddc84;
+  --green-soft: rgba(61, 220, 132, 0.12);
+  --red: #d13438;
+  --track: #2a2d33;
+  --thumb: #2a2d33;
+  --meter-off: #1a1c20;
+  --seg-on: #2a2d33;
+  --playing-bg: #182923;
+  --playing-wave-dim: rgba(61, 220, 132, 0.35);
+  /* pad hue color: hsl(var(--pad-hue) var(--pad-s) var(--pad-l)) */
+  --pad-s: 72%;
+  --pad-l: 66%;
+  --pad-dim-s: 60%;
+  --pad-dim-l: 66%;
+  --pad-dim-a: 0.38;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f4f5f7;
+  --surface: #ffffff;
+  --raised: #eef0f3;
+  --line: #e3e6ea;
+  --line2: #d3d8de;
+  --text: #14161a;
+  --sec: #565d68;
+  --ter: #6b727d;
+  --accent: #5b4bdb;
+  --accent-solid: #5b4bdb;
+  --green: #0f9d58;
+  --green-soft: rgba(15, 157, 88, 0.12);
+  --red: #c62828;
+  --track: #e3e6ea;
+  --thumb: #ffffff;
+  --meter-off: #eef0f3;
+  --seg-on: #ffffff;
+  --playing-bg: #e7f5ee;
+  --playing-wave-dim: rgba(15, 157, 88, 0.35);
+  --pad-s: 62%;
+  --pad-l: 44%;
+  --pad-dim-s: 55%;
+  --pad-dim-l: 44%;
+  --pad-dim-a: 0.34;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --bg: #f4f5f7;
+    --surface: #ffffff;
+    --raised: #eef0f3;
+    --line: #e3e6ea;
+    --line2: #d3d8de;
+    --text: #14161a;
+    --sec: #565d68;
+    --ter: #6b727d;
+    --accent: #5b4bdb;
+    --accent-solid: #5b4bdb;
+    --green: #0f9d58;
+    --green-soft: rgba(15, 157, 88, 0.12);
+    --red: #c62828;
+    --track: #e3e6ea;
+    --thumb: #ffffff;
+    --meter-off: #eef0f3;
+    --seg-on: #ffffff;
+    --playing-bg: #e7f5ee;
+    --playing-wave-dim: rgba(15, 157, 88, 0.35);
+    --pad-s: 62%;
+    --pad-l: 44%;
+    --pad-dim-s: 55%;
+    --pad-dim-l: 44%;
+    --pad-dim-a: 0.34;
+  }
+}
+
+/* Same in both themes. */
+:root {
+  --r-btn: 8px;
+  --r-tile: 10px;
+  --r-dialog: 14px;
+  /* Level meter, bottom to top (see spec, Metering). */
+  --meter-gradient: linear-gradient(to top, #2fbf71 0%, #2fbf71 62%, #f2b93b 82%, #e5484d 100%);
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  height: 100%;
+}
