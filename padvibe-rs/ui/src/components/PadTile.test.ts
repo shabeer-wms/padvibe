@@ -112,7 +112,7 @@ describe('PadTile', () => {
     expect(q('.seek .thumb')).not.toBeNull();
   });
 
-  it('dragging_the_seek_bar_seeks_once_per_frame_with_a_final_call_and_never_toggles_play', async () => {
+  it('dragging_the_seek_bar_seeks_once_per_frame_with_a_final_call', async () => {
     const tauri = mockTauri({ get_waveform: [] });
     comp = mount(PadTile, { target: document.body, props: { pad: pad({ state: 'playing', positionSeconds: 10 }), index: 2 } });
     flushSync();
@@ -137,9 +137,29 @@ describe('PadTile', () => {
     mouse(bar, 'pointermove', { clientX: 120 }); // no longer dragging
     await frame();
     expect(seeks().at(-1)).toEqual({ i: 2, fraction: 0.9 });
+  });
 
-    mouse(bar, 'click', { clientX: 150 });
+  it('no gesture on the seek bar or the cluster toggles play, while the tile itself does', async () => {
+    const tauri = mockTauri({ get_waveform: [] });
+    comp = mount(PadTile, { target: document.body, props: { pad: pad({ state: 'playing', positionSeconds: 10 }), index: 2 } });
+    flushSync();
+    sizeTrack();
+    const hit = q('.hit')!;
+    const bar = q('.seek')!;
+    const buttons = [...document.body.querySelectorAll<HTMLElement>('.cluster button')];
+    // structure: neither sits inside the tile's click target, and the tile root does not listen for clicks
+    expect(hit.contains(bar)).toBe(false);
+    for (const b of buttons) expect(hit.contains(b)).toBe(false);
+
+    for (const type of ['pointerdown', 'pointerup', 'click']) mouse(bar, type, { clientX: 150 });
+    for (const b of buttons) {
+      for (const type of ['pointerdown', 'pointerup', 'click']) mouse(b, type);
+    }
+    await new Promise((r) => setTimeout(r, 20));
     expect(tauri.calls.some((c) => c.cmd === 'play_pad')).toBe(false);
+
+    mouse(hit, 'click'); // control: the same sequence on the real click target does play
+    await vi.waitFor(() => expect(tauri.lastArgs('play_pad')).toEqual({ i: 2 }));
   });
 
   it('a_drag_outside_the_bar_clamps_to_zero_and_one', async () => {
@@ -224,7 +244,7 @@ describe('PadTile', () => {
     expect(document.body.querySelector<HTMLButtonElement>('[aria-label=Stop]')!.disabled).toBe(false);
   });
 
-  it('cluster_buttons_call_their_commands_and_do_not_toggle_play', async () => {
+  it('cluster_buttons_call_their_commands', async () => {
     const tauri = mockTauri({ get_waveform: [] });
     comp = mount(PadTile, { target: document.body, props: { pad: pad({ state: 'playing', positionSeconds: 10 }), index: 2 } });
     flushSync();
@@ -237,10 +257,9 @@ describe('PadTile', () => {
       document.body.querySelector<HTMLElement>(`[aria-label="${label}"]`)!.click();
       await vi.waitFor(() => expect(tauri.lastArgs(cmd)).toEqual(args));
     }
-    expect(tauri.calls.some((c) => c.cmd === 'play_pad')).toBe(false);
   });
 
-  it('the_cluster_buttons_are_24px_icon_buttons_without_text_labels', () => {
+  it('the_cluster_buttons_are_icon_only_and_labelled', () => {
     tile(pad({ state: 'playing' }));
     for (const b of cluster()) {
       expect(b.querySelector('svg')).not.toBeNull();
@@ -257,6 +276,55 @@ describe('PadTile', () => {
     flushSync();
     expect(q('.extras')).toBeNull();
     expect(q('input[type=range]')).toBeNull();
+  });
+
+  // ---- bottom row and loop indicator --------------------------------------------------------------
+
+  it('the_loop_icon_sits_in_the_top_row_next_to_the_key_chip_in_every_state', () => {
+    for (const over of [{ state: 'stopped' }, { state: 'playing' }, { state: 'paused', positionSeconds: 3 }] as const) {
+      tile(pad({ isLooping: true, keyboardShortcut: 'w', ...over }));
+      const loop = q('.top .loop')!;
+      expect(q('.bottom .loop')).toBeNull();
+      expect(loop.getAttribute('aria-label')).toBe('Loop on');
+      expect(loop.getAttribute('role')).toBe('img');
+      expect(loop.querySelector('title')!.textContent).toBe('Loop on');
+      expect(loop.nextElementSibling).toBe(q('.top .key'));
+      expect(Number(loop.getAttribute('width'))).toBeLessThanOrEqual(13);
+      unmount(comp!);
+    }
+    tile(pad({ isLooping: false }));
+    expect(q('.loop')).toBeNull();
+  });
+
+  it('the_loop_icon_stays_while_the_pill_is_revealed_on_a_stopped_tile', () => {
+    tile(pad({ isLooping: true }));
+    expect(q('.top .loop')).not.toBeNull();
+    q('[data-pad]')!.dispatchEvent(new MouseEvent('mouseenter'));
+    flushSync();
+    expect(cluster()).toHaveLength(4);
+    expect(q('.top .loop')).not.toBeNull();
+  });
+
+  it('revealing_the_pill_does_not_change_the_time_text', () => {
+    tile(pad({ state: 'stopped' }));
+    const before = q('.time')!.textContent;
+    q('[data-pad]')!.dispatchEvent(new MouseEvent('mouseenter'));
+    flushSync();
+    expect(cluster()).toHaveLength(4);
+    expect(q('.time')!.textContent).toBe(before);
+    expect(before).toBe('1:30');
+  });
+
+  it('the_total_stays_available_as_the_tile_description_when_only_the_position_shows', () => {
+    tile(pad({ state: 'playing', positionSeconds: 42 }));
+    expect(q('.hit')!.getAttribute('title')).toBe('0:42 of 1:30');
+    expect(q('.seek')!.getAttribute('aria-valuetext')).toBe('0:42 of 1:30');
+    unmount(comp!);
+    tile(pad({ state: 'stopped' }));
+    expect(q('.hit')!.getAttribute('title')).toBe('0:00 of 1:30');
+    unmount(comp!);
+    tile(emptyPad());
+    expect(q('.hit')!.hasAttribute('title')).toBe(false);
   });
 
   // ---- context menu quick options ----------------------------------------------------------------

@@ -16,6 +16,7 @@
   import { pushNotice, state as appState } from '../lib/stores';
   import { throttleFrame } from '../lib/throttle';
   import { padHue } from '../lib/theme';
+  import { transportLayout } from '../lib/transportLayout';
   import type { PadView } from '../lib/types';
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import SeekBar from './SeekBar.svelte';
@@ -28,8 +29,6 @@
    */
   let { pad, index, canRemove = true }: { pad: PadView; index: number; canRemove?: boolean } = $props();
 
-  const COMPACT_BELOW = 150; // only restart and stop in the transport cluster
-  const ROOMY_FROM = 240; // below this, the cluster takes the room of the loop icon and the total time
   let width = $state(0);
   let hover = $state(false);
   let focused = $state(false);
@@ -44,15 +43,18 @@
   const progress = $derived(
     active && pad.durationSeconds > 0 ? Math.min(1, pad.positionSeconds / pad.durationSeconds) : 0,
   );
-  // width 0 means "not measured yet", which is neither compact nor tight
-  const compact = $derived(width > 0 && width < COMPACT_BELOW);
   // The transport is never hover-only while the pad is playing or paused.
-  const showTransport = $derived(!empty && (pad.state !== 'stopped' || hover || focused));
-  const tight = $derived(showTransport && width > 0 && width < ROOMY_FROM);
+  const layout = $derived(transportLayout(width, pad.state, hover || focused));
   const timeText = $derived(
-    active && !tight
+    layout.time === 'both'
       ? `${formatTime(pad.positionSeconds)} / ${formatTime(pad.durationSeconds)}`
-      : formatTime(active ? pad.positionSeconds : pad.durationSeconds),
+      : layout.time === 'position'
+        ? formatTime(pad.positionSeconds)
+        : formatTime(pad.durationSeconds),
+  );
+  // The total is always reachable, also when the label only has room for the position.
+  const timeTitle = $derived(
+    empty ? undefined : `${formatTime(active ? pad.positionSeconds : 0)} of ${formatTime(pad.durationSeconds)}`,
   );
 
   // A derived string, so the effect re-runs when the path changes, not on every transport tick
@@ -192,8 +194,11 @@
 >
   {#if !empty}<WaveformCanvas {peaks} {progress} tone="{pad.state}/{pad.color ?? index}" />{/if}
 
+  <!-- Space on a focused tile stays "stop all" for the window (see isActivatableTarget). -->
   <button
     class="hit"
+    data-space-stops
+    title={timeTitle}
     aria-label={empty ? `Assign sample to pad ${index + 1}` : pad.name}
     onclick={() => (empty ? assign() : act(playPad(index)))}
   ></button>
@@ -218,6 +223,9 @@
       {:else}
         <div class="name" dir="auto">{empty ? 'Empty' : pad.name}</div>
       {/if}
+      {#if pad.isLooping}
+        <svg class="loop" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Loop on"><title>Loop on</title><path d="M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 0 1-3 3H3" /></svg>
+      {/if}
       {#if pad.keyboardShortcut}<div class="key">{pad.keyboardShortcut.toUpperCase()}</div>{/if}
     </div>
 
@@ -236,13 +244,10 @@
       {/if}
       {#if !empty}<span class="time">{timeText}</span>{/if}
       <span class="spacer"></span>
-      {#if pad.isLooping && !tight}
-        <svg class="loop" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Loop"><path d="M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 0 1-3 3H3" /></svg>
-      {/if}
-      {#if showTransport}
+      {#if layout.pill !== 'none'}
         <TileTransport
           stopped={pad.state === 'stopped'}
-          narrow={compact}
+          narrow={layout.pill === 'narrow'}
           onrestart={() => act(restartPad(index))}
           onskip={(sec) => act(skipPad(index, sec))}
           onstop={() => act(stopPad(index))}
@@ -254,6 +259,7 @@
   {#if !empty}
     <SeekBar
       progress={progress}
+      live={active}
       position={active ? pad.positionSeconds : 0}
       duration={pad.durationSeconds}
       onseek={(f) => act(seekPad(index, f))}
@@ -405,8 +411,15 @@
     color: var(--green);
   }
   .time {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
     font-family: var(--font-mono);
     font-size: 11px;
+  }
+  .loop {
+    flex: none;
+    color: var(--sec);
   }
   .spacer {
     flex: 1;

@@ -74,13 +74,7 @@
           <PadTile pad={x.pad} index={x.i} canRemove={pads.length > 1} />
         {/each}
         {#if s.id === 'foreground'}
-          <!-- Space is "stop all" for the window; here it activates the button instead. -->
-          <button
-            class="add"
-            aria-label="Add pad"
-            onclick={add}
-            onkeydown={(e) => e.key === ' ' && e.stopPropagation()}
-          >
+          <button class="add" aria-label="Add pad" onclick={add}>
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
             <span>Add pad</span>
           </button>

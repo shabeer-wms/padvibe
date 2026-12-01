@@ -77,4 +77,50 @@ describe('keyboard', () => {
     expect(isTypingTarget(mk('<button></button>'))).toBe(false);
     expect(isTypingTarget(null)).toBe(false);
   });
+
+  describe('Space and Enter on a control that activates itself', () => {
+    const ctx = { editing: false, pads };
+    /** Dispatch on a real element so `e.target` is it, as in the window handler. */
+    const fire = (html: string, init: KeyboardEventInit, inner?: string) => {
+      const host = document.createElement('div');
+      host.innerHTML = html;
+      const el = (inner ? host.querySelector(inner) : host.firstElementChild) as HTMLElement;
+      let r: ReturnType<typeof handleKey> | undefined;
+      el.addEventListener('keydown', (e) => (r = handleKey(e, ctx)));
+      el.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, ...init }));
+      return r;
+    };
+    const controls = [
+      '<button>Forward</button>',
+      '<div role="button" tabindex="0">x</div>',
+      '<div role="menuitem">x</div>',
+      '<div role="menuitemcheckbox">x</div>',
+      '<div role="menuitemradio">x</div>',
+      '<a href="#x">x</a>',
+      '<details><summary>x</summary></details>',
+    ];
+
+    it.each(controls)('Space and Enter on %s are not shortcuts', (html) => {
+      expect(fire(html, { key: ' ' }, html.includes('summary') ? 'summary' : undefined)).toBeNull();
+      expect(fire(html, { key: 'Enter' }, html.includes('summary') ? 'summary' : undefined)).toBeNull();
+    });
+
+    it('a target inside a control counts as the control', () => {
+      expect(fire('<button><svg><path/></svg></button>', { key: ' ' }, 'path')).toBeNull();
+    });
+
+    it('pad keys and Shift+key still work from a control', () => {
+      expect(fire('<button>x</button>', { key: 'w', code: 'KeyW' })).toEqual({ type: 'play', i: 1 });
+      expect(fire('<button>x</button>', { key: 'Q', code: 'KeyQ', shiftKey: true })).toEqual({ type: 'stop', i: 0 });
+    });
+
+    it('Space still stops everything from the page, a non-control and a slider (it does nothing there)', () => {
+      expect(fire('<div>x</div>', { key: ' ' })).toEqual({ type: 'stopAll' });
+      expect(fire('<div role="slider" tabindex="0">x</div>', { key: ' ' })).toEqual({ type: 'stopAll' });
+    });
+
+    it('a pad tile button opts out: Space there is stop-all, as ever', () => {
+      expect(fire('<button data-space-stops>x</button>', { key: ' ' })).toEqual({ type: 'stopAll' });
+    });
+  });
 });

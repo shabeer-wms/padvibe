@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import menuPanelSource from '../components/MenuPanel.svelte?raw';
 import { placeMenu } from './placeMenu';
 
 const vp = { w: 800, h: 600 };
@@ -34,5 +35,20 @@ describe('placeMenu', () => {
     const q = placeMenu(point(799, 599), { w: 100, h: 100 }, vp);
     expect(q.left + 100).toBeLessThanOrEqual(796);
     expect(q.top + 100).toBeLessThanOrEqual(596);
+  });
+
+  it('a menu taller than the viewport is placed at the top margin whatever the anchor', () => {
+    // MenuPanel measures the height after CSS max-height (viewport - 8), so h is at most 592 here.
+    for (const y of [0, 5, 300, 599]) {
+      const p = placeMenu(point(100, y), { w: 100, h: 592 }, vp);
+      expect(p.top).toBe(4);
+      expect(p.top + 592).toBeLessThanOrEqual(vp.h - 4);
+    }
+  });
+
+  it('the menu panel caps its own height at the viewport and scrolls (jsdom has no CSS, so read the rule)', () => {
+    const rule = /\n  \.menu \{([^}]*)\}/.exec(menuPanelSource)![1];
+    expect(rule).toMatch(/max-height:\s*calc\(100vh - 8px\)/);
+    expect(rule).toMatch(/overflow-y:\s*auto/);
   });
 });

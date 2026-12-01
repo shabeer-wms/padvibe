@@ -9,7 +9,9 @@ import type { StateSnapshot } from '../lib/types';
 import PadGrid from './PadGrid.svelte';
 
 let comp: ReturnType<typeof mount> | undefined;
+const scrollIntoView = Element.prototype.scrollIntoView;
 afterEach(() => {
+  Element.prototype.scrollIntoView = scrollIntoView;
   if (comp) unmount(comp);
   comp = undefined;
   document.body.innerHTML = '';
@@ -106,21 +108,6 @@ describe('PadGrid', () => {
     await vi.waitFor(() => expect(tauri.calls.filter((c) => c.cmd === 'add_pad')).toHaveLength(1));
     flushSync();
     expect(document.querySelectorAll('[data-pad]')).toHaveLength(5);
-  });
-
-  it('space_on_the_add_tile_adds_a_pad_instead_of_stopping_everything', async () => {
-    const tauri = mockTauri({ get_waveform: [] });
-    state.set(snapshot());
-    comp = mount(PadGrid, { target: document.body });
-    flushSync();
-    const add = document.querySelector<HTMLElement>('[aria-label="Add pad"]')!;
-    const stopAll = vi.fn();
-    window.addEventListener('keydown', stopAll); // App's window handler would turn Space into stop-all
-    add.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
-    window.removeEventListener('keydown', stopAll);
-    expect(stopAll).not.toHaveBeenCalled();
-    add.click(); // the browser's click that follows Space or Enter
-    await vi.waitFor(() => expect(tauri.calls.some((c) => c.cmd === 'add_pad')).toBe(true));
   });
 
   it('the_new_pad_is_focused_and_scrolled_into_view_when_the_state_has_one_more', async () => {

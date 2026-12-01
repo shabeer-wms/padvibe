@@ -16,26 +16,21 @@
     onskip: (seconds: number) => void;
     onstop: () => void;
   } = $props();
-
-  const stop = (fn: () => void) => (e: MouseEvent) => {
-    e.stopPropagation();
-    fn();
-  };
 </script>
 
 <div class="cluster" role="group" aria-label="Transport">
-  <button type="button" aria-label="Restart" title="Restart" onclick={stop(onrestart)}>
+  <button type="button" aria-label="Restart" title="Restart" onclick={onrestart}>
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5v14M19 5L8.5 12 19 19z" /></svg>
   </button>
   {#if !narrow}
-    <button type="button" aria-label="Back 5 seconds" title="Back 5 seconds" onclick={stop(() => onskip(-5))}>
+    <button type="button" aria-label="Back 5 seconds" title="Back 5 seconds" onclick={() => onskip(-5)}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.1 8.1A7.5 7.5 0 1 0 12 5.5M14.5 3L12 5.5 14.5 8" /><text x="12" y="16.2" text-anchor="middle" font-size="9.5" font-weight="700" fill="currentColor" stroke="none">5</text></svg>
     </button>
-    <button type="button" aria-label="Forward 5 seconds" title="Forward 5 seconds" onclick={stop(() => onskip(5))}>
+    <button type="button" aria-label="Forward 5 seconds" title="Forward 5 seconds" onclick={() => onskip(5)}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.9 8.1A7.5 7.5 0 1 1 12 5.5M9.5 3L12 5.5 9.5 8" /><text x="12" y="16.2" text-anchor="middle" font-size="9.5" font-weight="700" fill="currentColor" stroke="none">5</text></svg>
     </button>
   {/if}
-  <button type="button" aria-label="Stop" title="Stop" disabled={stopped} onclick={stop(onstop)}>
+  <button type="button" aria-label="Stop" title="Stop" disabled={stopped} onclick={onstop}>
     <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5" /></svg>
   </button>
 </div>

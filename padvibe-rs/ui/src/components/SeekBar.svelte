@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { formatTime } from '../lib/format';
   import { throttleFrame } from '../lib/throttle';
 
@@ -10,12 +10,15 @@
    */
   let {
     progress,
+    live,
     position,
     duration,
     onseek,
     onskip,
   }: {
     progress: number;
+    /** The pad is playing or paused: its progress will move on its own after a seek. */
+    live: boolean;
     position: number;
     duration: number;
     onseek: (fraction: number) => void;
@@ -24,18 +27,38 @@
 
   let track: HTMLElement;
   let dragging = $state(false);
-  // While the pointer is down (and until the engine's next position arrives) the bar shows the
-  // pointer, not the stale playhead.
+  // While the pointer is down the bar shows the pointer, not the stale playhead. After the release
+  // a live pad keeps showing it until the engine's next position arrives (or 250 ms); a stopped pad
+  // reports no progress, so the bar goes back to what the engine reports at once.
   let scrub = $state<number | null>(null);
+  let hold: ReturnType<typeof setTimeout> | undefined;
   const shown = $derived(scrub ?? progress);
   const pct = $derived(Math.round(shown * 1000) / 10);
 
   // One IPC per animation frame while dragging; the release sends the last value at once.
-  const send = throttleFrame((f: number) => onseek(f));
+  // `discard` drops a pending call when the drag is cancelled or the bar goes away (its pad may be gone).
+  let discard = false;
+  const send = throttleFrame((f: number) => {
+    if (!discard) onseek(f);
+  });
 
   $effect(() => {
     progress;
-    if (!untrack(() => dragging)) scrub = null;
+    if (!untrack(() => dragging)) release();
+  });
+  const release = () => {
+    clearTimeout(hold);
+    scrub = null;
+  };
+  function abort() {
+    if (!dragging) return;
+    discard = true;
+    dragging = false;
+    release();
+  }
+  onDestroy(() => {
+    discard = true;
+    clearTimeout(hold);
   });
 
   function fraction(e: MouseEvent) {
@@ -47,6 +70,8 @@
     if (e.button !== 0) return;
     e.stopPropagation();
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+    discard = false;
+    clearTimeout(hold); // a new drag during the hold of the last one
     dragging = true;
     scrub = fraction(e);
     send(scrub);
@@ -62,6 +87,8 @@
     scrub = fraction(e);
     send(scrub);
     send.flush();
+    if (live) hold = setTimeout(release, 250);
+    else release();
   }
 
   function onkeydown(e: KeyboardEvent) {
@@ -92,10 +119,8 @@
   onpointerdown={down}
   onpointermove={move}
   onpointerup={up}
-  onpointercancel={() => {
-    dragging = false;
-    scrub = null;
-  }}
+  onpointercancel={abort}
+  onlostpointercapture={abort}
   onclick={(e) => e.stopPropagation()}
   {onkeydown}
 >

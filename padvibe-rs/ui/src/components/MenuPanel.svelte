@@ -172,6 +172,9 @@
     top: 0;
     z-index: 100;
     min-width: 168px;
+    /* never taller than the window: placeMenu then pins it at the top margin and the rows scroll */
+    max-height: calc(100vh - 8px);
+    overflow-y: auto;
     padding: 4px;
     display: flex;
     flex-direction: column;
