@@ -3,7 +3,9 @@
 //!
 //! A cpal stream is not `Send` on every platform and closing one can block, so each stream lives
 //! on its own thread: `open` waits for that thread to build and start it, and dropping the sink
-//! only tells the thread to close it. A stuck close never blocks whoever dropped the sink.
+//! tells the thread to close the stream and WAITS until it has. The engine drops sinks on helper
+//! threads with a deadline, so a close that hangs is measured there (`Wedged`, device blocked)
+//! and a reopen of the same device never overlaps the native close.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
@@ -11,7 +13,7 @@ use std::thread;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfig};
-use crossbeam_channel::{bounded, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 
 use super::sink::{DeviceInfo, OutputSink, RenderFn, SinkError, SinkFactory};
 
@@ -58,23 +60,27 @@ impl SinkFactory for CpalSinkFactory {
     fn open(&self, name: &str, buffer_frames: u32, channels: Option<u16>, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError> {
         let (ready_tx, ready_rx) = bounded(1);
         let (close_tx, close_rx) = bounded::<()>(0);
+        let (done_tx, done_rx) = bounded::<()>(0);
         let failed = Arc::new(AtomicBool::new(false));
         let (n, lost) = (name.to_string(), failed.clone());
         thread::Builder::new()
             .name(format!("padvibe-stream-{name}"))
-            .spawn(move || match start_stream(&n, buffer_frames, channels, render, lost) {
-                Ok((stream, rate, ch)) => {
-                    let _ = ready_tx.send(Ok((rate, ch)));
-                    let _ = close_rx.recv(); // until the sink is dropped
-                    drop(stream);
-                }
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
+            .spawn(move || {
+                let _done = done_tx; // dropped after the stream, even on a panic: releases `CpalSink::drop`
+                match start_stream(&n, buffer_frames, channels, render, lost) {
+                    Ok((stream, rate, ch)) => {
+                        let _ = ready_tx.send(Ok((rate, ch)));
+                        let _ = close_rx.recv(); // until the sink is dropped
+                        drop(stream);
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
                 }
             })
             .map_err(|e| SinkError::Open(format!("cannot start a stream thread: {e}")))?;
         let (rate, ch) = ready_rx.recv().map_err(|_| SinkError::Open("stream thread ended".into()))??;
-        Ok(Box::new(CpalSink { name: name.into(), rate, channels: ch, failed, _close: close_tx }))
+        Ok(Box::new(CpalSink { name: name.into(), rate, channels: ch, failed, close: Some(close_tx), done: done_rx }))
     }
 }
 
@@ -146,7 +152,17 @@ struct CpalSink {
     channels: u16,
     failed: Arc<AtomicBool>,
     /// Dropping it tells the stream thread to close the stream.
-    _close: Sender<()>,
+    close: Option<Sender<()>>,
+    /// Disconnects once the stream thread has closed the stream.
+    done: Receiver<()>,
+}
+
+impl Drop for CpalSink {
+    /// Blocks until the native stream is closed: call it on a helper thread, never the engine's.
+    fn drop(&mut self) {
+        drop(self.close.take());
+        let _ = self.done.recv();
+    }
 }
 
 impl OutputSink for CpalSink {
