@@ -1,6 +1,8 @@
 pub mod biquad;
 pub mod cache;
+pub mod cpal_sink;
 pub mod decode;
+pub mod devices;
 pub mod engine;
 pub mod mixer;
 pub mod sink;

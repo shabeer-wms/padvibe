@@ -1,7 +1,7 @@
 //! Output devices as the engine sees them. cpal sits behind these traits; tests use the null sink.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,20 +33,30 @@ impl std::fmt::Display for SinkError {
 
 impl std::error::Error for SinkError {}
 
+/// Every call may block (native audio APIs do): the engine makes them on helper threads.
 pub trait SinkFactory: Send + Sync {
+    /// Output devices, raw (the engine dedupes and numbers them with `devices::number_devices`).
     fn list(&self) -> Vec<DeviceInfo>;
     fn default_name(&self) -> Option<String>;
     /// Opens and starts a stream that calls `render` for every block. Dropping the sink closes it.
-    fn open(&self, name: &str, buffer_frames: u32, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError>;
+    /// `channels`: ask for that many output channels instead of the device's default.
+    fn open(&self, name: &str, buffer_frames: u32, channels: Option<u16>, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError>;
+    /// Drops and recreates the host's view of the devices (recovery after repeated open failures).
+    fn rebuild(&self) {}
 }
 
 pub trait OutputSink: Send {
     fn sample_rate(&self) -> u32;
     fn channels(&self) -> u16;
     fn name(&self) -> String;
+    /// The device went away (unplugged, invalidated); the engine then closes the stream.
+    fn failed(&self) -> bool {
+        false
+    }
 }
 
-type OpenStreams = Arc<Mutex<HashMap<String, (Arc<Mutex<RenderFn>>, usize)>>>;
+/// Name -> (callback, channels, serial of the sink that owns the entry).
+type OpenStreams = Arc<Mutex<HashMap<String, (Arc<Mutex<RenderFn>>, usize, u64)>>>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -58,6 +68,7 @@ pub struct NullSinkFactory {
     devices: Vec<(String, u32, u16)>,
     open: OpenStreams,
     fail_next: AtomicBool,
+    serial: AtomicU64,
 }
 
 impl Default for NullSinkFactory {
@@ -73,6 +84,7 @@ impl NullSinkFactory {
             devices: devices.iter().map(|(n, r, c)| (n.to_string(), *r, *c)).collect(),
             open: Default::default(),
             fail_next: AtomicBool::new(false),
+            serial: AtomicU64::new(0),
         }
     }
 
@@ -83,7 +95,7 @@ impl NullSinkFactory {
 
     /// Runs the device's callback for `frames` frames and returns the block; empty when not open.
     pub fn pump(&self, device: &str, frames: usize) -> Vec<f32> {
-        let Some((render, channels)) = lock(&self.open).get(device).cloned() else {
+        let Some((render, channels, _)) = lock(&self.open).get(device).cloned() else {
             return Vec::new();
         };
         let mut buf = vec![0.0; frames * channels];
@@ -111,13 +123,16 @@ impl SinkFactory for NullSinkFactory {
         self.devices.first().map(|d| d.0.clone())
     }
 
-    fn open(&self, name: &str, _buffer_frames: u32, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError> {
+    /// The latest stream opened on a name is the one `pump` runs.
+    fn open(&self, name: &str, _buffer_frames: u32, channels: Option<u16>, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError> {
         if self.fail_next.swap(false, Ordering::SeqCst) {
             return Err(SinkError::Open("simulated open failure".into()));
         }
-        let (_, rate, channels) = self.devices.iter().find(|d| d.0 == name).ok_or_else(|| SinkError::NotFound(name.into()))?;
-        lock(&self.open).insert(name.to_string(), (Arc::new(Mutex::new(render)), *channels as usize));
-        Ok(Box::new(NullSink { name: name.to_string(), rate: *rate, channels: *channels, open: self.open.clone() }))
+        let (_, rate, ch) = self.devices.iter().find(|d| d.0 == name).ok_or_else(|| SinkError::NotFound(name.into()))?;
+        let channels = channels.unwrap_or(*ch);
+        let serial = self.serial.fetch_add(1, Ordering::SeqCst);
+        lock(&self.open).insert(name.to_string(), (Arc::new(Mutex::new(render)), channels as usize, serial));
+        Ok(Box::new(NullSink { name: name.to_string(), rate: *rate, channels, serial, open: self.open.clone() }))
     }
 }
 
@@ -125,6 +140,7 @@ struct NullSink {
     name: String,
     rate: u32,
     channels: u16,
+    serial: u64,
     open: OpenStreams,
 }
 
@@ -142,7 +158,10 @@ impl OutputSink for NullSink {
 
 impl Drop for NullSink {
     fn drop(&mut self) {
-        let closed = lock(&self.open).remove(&self.name);
+        let mut open = lock(&self.open);
+        // A newer stream on the same name keeps its entry.
+        let closed = if open.get(&self.name).is_some_and(|e| e.2 == self.serial) { open.remove(&self.name) } else { None };
+        drop(open);
         drop(closed); // the render closure (and any voices in it) drops here, outside the map lock
     }
 }

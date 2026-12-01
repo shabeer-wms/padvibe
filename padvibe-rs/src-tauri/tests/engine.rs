@@ -1,4 +1,4 @@
-use padvibe_lib::audio::engine::{Engine, EngineEvent, EngineHandle, EngineSettings, PlayRequest};
+use padvibe_lib::audio::engine::{Engine, EngineEvent, EngineHandle, EngineSettings, PlayRequest, STOPPED_BEFORE_START};
 use padvibe_lib::audio::sink::{NullSinkFactory, SinkFactory};
 use padvibe_lib::model::FilterType;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -103,8 +103,16 @@ impl Rig {
         self.next_with(|| {})
     }
 
+    /// Next event while running the callback on empty blocks (adopts queued voices, plays nothing).
+    fn next_adopting(&self) -> EngineEvent {
+        self.next_with(|| {
+            self.pump(0);
+        })
+    }
+
+    /// `VoiceStarted` fires once the device callback has adopted the voice.
     fn started(&self, id: u64) {
-        match self.next() {
+        match self.next_adopting() {
             EngineEvent::VoiceStarted { voice, .. } if voice == id => {}
             e => panic!("expected VoiceStarted({id}), got {e:?}"),
         }
@@ -196,7 +204,7 @@ fn play_emits_started_then_finished() {
     let r = rig();
     let p = r.wav("a.wav", 4800, 0.5);
     let id = r.h.play(req(&p));
-    match r.next() {
+    match r.next_adopting() {
         EngineEvent::VoiceStarted { voice, path, duration_s } => {
             assert_eq!((voice, path.as_str()), (id, p.as_str()));
             assert!((duration_s - 0.1).abs() < 1e-9, "{duration_s}");
@@ -499,19 +507,11 @@ fn unload_stops_and_evicts() {
 }
 
 #[test]
-fn device_open_failure_emits_play_failed_and_next_play_works() {
+fn device_open_failure_is_retried() {
+    // Recovery beyond one retry (host rebuild, default fallback) is covered in tests/devices.rs.
     let r = rig();
     let p = r.wav("a.wav", RATE, 0.3);
     r.sink.fail_next_open();
-    r.h.play(req(&p));
-    match r.next() {
-        EngineEvent::PlayFailed { reason, .. } => assert!(reason.starts_with("cannot open output device"), "{reason}"),
-        e => panic!("{e:?}"),
-    }
-    let mut unknown = req(&p);
-    unknown.device_name = Some("No Such Device".into());
-    r.h.play(unknown);
-    assert!(matches!(r.next(), EngineEvent::PlayFailed { .. }));
     let id = r.h.play(req(&p));
     r.started(id);
 }
@@ -524,13 +524,12 @@ fn render_callback_never_allocates_or_frees() {
     // Open the device and lock the null sink's own mutex once: std may allocate on a mutex's first
     // lock, and that belongs to the test double, not to the callback.
     let w = r.h.play(req(&long));
-    r.started(w);
-    r.pump(0);
+    r.started(w); // runs the callback, which adopts each voice before it counts as started
     let (a, b, c) = (r.h.play(req(&long)), r.h.play(req(&long)), r.h.play(req(&blip)));
     for id in [a, b, c] {
         r.started(id);
     }
-    r.h.stop_path(&long); // three Removes, two of them behind their Adds
+    r.h.stop_path(&long); // three Removes
     let stopped: HashSet<u64> = [r.finished(), r.finished(), r.finished()].into();
     assert_eq!(stopped, [w, a, b].into());
     let d = r.h.play(req(&long));
@@ -540,7 +539,7 @@ fn render_callback_never_allocates_or_frees() {
     r.h.set_filter(&long, FilterType::LowPass, 2000.0);
     r.h.seek_path(&long, 0.25);
     assert!(r.barrier().is_empty()); // every command above is in the callback's queue
-    // One pump applies Add x4, Remove x3, loop, volume, filter and seek, and ends the blip.
+    // One pump applies Remove x3, loop, volume, filter and seek, and ends the blip.
     ALLOCS.with(|n| n.set(0));
     FREES.with(|n| n.set(0));
     ARMED.with(|x| x.set(true));
@@ -592,7 +591,8 @@ fn trigger_stop_storm_1000_cycles_does_not_deadlock() {
                 }
                 EngineEvent::VoiceFinished { voice, .. } => assert!(finished.insert(voice), "finished twice: {voice}"),
                 EngineEvent::PlayFailed { reason, .. } => {
-                    assert_eq!(reason, "too many sounds playing");
+                    // Stopped before the callback adopted it, or all slots in transit.
+                    assert!(reason == STOPPED_BEFORE_START || reason == "too many sounds playing", "{reason}");
                     failed += 1;
                     last_settled = started.len() + failed == 1001;
                 }
@@ -646,6 +646,7 @@ fn stop_reports_the_final_cursor_and_not_ended() {
 #[test]
 fn start_seconds_starts_mid_file_and_clamps() {
     let r = rig();
+    r.h.pause_reaper(true); // the voice started past the end ends at once; keep it listed
     let p = r.wav("long.wav", RATE * 2, 0.2);
     let play_at = |secs: f64| {
         let mut q = req(&p);
@@ -678,7 +679,7 @@ fn resampled_clip_is_cached_and_shared_across_plays() {
     r.finished();
     r.finished();
     let c = r.h.play(req(&p));
-    match r.next() {
+    match r.next_adopting() {
         EngineEvent::VoiceStarted { voice, duration_s, .. } => {
             assert_eq!(voice, c);
             assert!((duration_s - 1.0).abs() < 1e-3, "{duration_s}");
