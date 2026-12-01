@@ -19,7 +19,7 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use super::cache::{AudioCache, Loaded};
 use super::decode::DecodeError;
-use super::mixer::{mix_block, BlockLevels, MixVoice, Source, VoiceMirror, VoiceParams};
+use super::mixer::{mix_block_smoothed, BlockLevels, MixVoice, Smoothed, Source, VoiceMirror, VoiceParams};
 use super::sink::{OutputSink, RenderFn, SinkError, SinkFactory};
 use super::source::CachedSource;
 use super::stream_source::StreamSource;
@@ -38,6 +38,7 @@ pub struct PlayRequest {
     pub path: String,
     /// None: the system default device.
     pub device_name: Option<String>,
+    /// Linear gain in `[0, 1]` (callers apply `taper::position_to_gain` to a fader position).
     pub volume: f32,
     pub looping: bool,
     pub output_channels: Option<Vec<u32>>,
@@ -264,10 +265,10 @@ impl Engine {
     }
 }
 
-/// Non-finite volumes become silence; negative ones are 0.
+/// Gain in `[0, 1]`; non-finite becomes silence.
 fn sane_volume(v: f32) -> f32 {
     if v.is_finite() {
-        v.max(0.0)
+        v.clamp(0.0, 1.0)
     } else {
         0.0
     }
@@ -303,6 +304,8 @@ impl EngineHandle {
         self.send(Cmd::Looping(path.into(), on));
     }
 
+    /// `volume` is linear GAIN in `[0, 1]` (non-finite is 0, out of range is clamped); callers
+    /// convert a fader position with `taper::position_to_gain`. Applied smoothly (10 ms).
     pub fn set_volume(&self, path: &str, volume: f32) {
         self.send(Cmd::Volume(path.into(), sane_volume(volume)));
     }
@@ -311,7 +314,8 @@ impl EngineHandle {
         self.send(Cmd::Filter(path.into(), kind, hz));
     }
 
-    /// Clamped to 0..=1; non-finite values are ignored. Applies from the next block.
+    /// Linear GAIN clamped to 0..=1 (callers apply `taper::position_to_gain`); non-finite values
+    /// are ignored. Each device bus glides to it from the next block (10 ms).
     pub fn set_master_volume(&self, v: f32) {
         if v.is_finite() {
             self.inner.master.store(v.clamp(0.0, 1.0).to_bits(), Relaxed);
@@ -429,11 +433,15 @@ fn open_device(factory: &dyn SinkFactory, name: &str, buffer_frames: u32, master
     let (ret_tx, returned) = RingBuffer::new(MAX_VOICES);
     let levels = Arc::new(Levels::default());
     let channels = Arc::new(AtomicUsize::new(0));
+    let rate_cell = Arc::new(AtomicU32::new(0));
     let mut render = Render {
         cmds: cmd_rx,
         returned: ret_tx,
         voices: Vec::with_capacity(MAX_VOICES),
         master: master.clone(),
+        master_gain: Smoothed::new(1.0, 0),
+        master_rate: 0,
+        rate: rate_cell.clone(),
         levels: levels.clone(),
         channels: channels.clone(),
     };
@@ -443,6 +451,7 @@ fn open_device(factory: &dyn SinkFactory, name: &str, buffer_frames: u32, master
     if rate == 0 || ch == 0 {
         return Err(SinkError::Open(format!("device reports {rate} Hz, {ch} channels")));
     }
+    rate_cell.store(rate, Relaxed); // before `channels`, whose Release publishes it
     channels.store(ch as usize, Release);
     Ok((Device { _sink: sink, rate, cmds, pending: VecDeque::new(), returned, in_flight: 0 }, levels))
 }
@@ -453,6 +462,10 @@ struct Render {
     returned: Producer<MixVoice>,
     voices: Vec<MixVoice>,
     master: Arc<AtomicU32>,
+    /// This bus's smoothed master gain; rebuilt at the device rate on the first block.
+    master_gain: Smoothed,
+    master_rate: u32,
+    rate: Arc<AtomicU32>,
     levels: Arc<Levels>,
     channels: Arc<AtomicUsize>,
 }
@@ -462,8 +475,16 @@ impl Render {
         while let Ok(cmd) = self.cmds.pop() {
             self.apply(cmd);
         }
-        let master = f32::from_bits(self.master.load(Relaxed));
-        let lv = mix_block(&mut self.voices, master, out, self.channels.load(Acquire));
+        let channels = self.channels.load(Acquire);
+        let rate = self.rate.load(Relaxed);
+        let target = f32::from_bits(self.master.load(Relaxed));
+        if self.master_rate != rate {
+            self.master_rate = rate;
+            self.master_gain = Smoothed::new(target, rate); // a new bus starts at the master, no ramp
+        } else {
+            self.master_gain.set_target(target);
+        }
+        let lv = mix_block_smoothed(&mut self.voices, &mut self.master_gain, out, channels);
         self.levels.store(lv);
     }
 
@@ -501,7 +522,7 @@ impl Render {
             }
             AudioCmd::Volume(id, vol) => {
                 if let Some(v) = self.voice(id) {
-                    v.volume = vol;
+                    v.volume.set_target(vol);
                 }
             }
             AudioCmd::Filter(id, kind, hz, rate) => {

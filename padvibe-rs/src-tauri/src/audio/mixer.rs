@@ -20,8 +20,60 @@ pub trait Source: Send {
     fn channels(&self) -> usize;
 }
 
+/// Time constant of the gain smoother.
+const SMOOTH_SECONDS: f64 = 0.010;
+/// A smoother within this of its target snaps onto it, so it settles exactly.
+const SNAP: f32 = 1e-5;
+
+/// A gain that glides to its target with a one-pole filter (time constant 10 ms), so volume
+/// changes never step. No allocation; `next` advances one sample.
+#[derive(Clone, Copy, Debug)]
+pub struct Smoothed {
+    current: f32,
+    target: f32,
+    coef: f32,
+}
+
+impl Smoothed {
+    /// Starts settled at `value` (a non-finite value is 0).
+    pub fn new(value: f32, sample_rate: u32) -> Self {
+        let value = if value.is_finite() { value } else { 0.0 };
+        let coef = (1.0 - (-1.0 / (SMOOTH_SECONDS * sample_rate.max(1) as f64)).exp()) as f32;
+        Smoothed { current: value, target: value, coef }
+    }
+
+    /// Non-finite targets are ignored.
+    pub fn set_target(&mut self, target: f32) {
+        if target.is_finite() {
+            self.target = target;
+        }
+    }
+
+    pub fn value(&self) -> f32 {
+        self.current
+    }
+
+    /// True when the gain equals its target exactly (constant over a block).
+    pub fn settled(&self) -> bool {
+        self.current == self.target
+    }
+
+    /// Advances one sample and returns the gain for it.
+    #[inline]
+    pub fn next(&mut self) -> f32 {
+        if self.current != self.target {
+            let d = self.target - self.current;
+            let n = self.current + self.coef * d;
+            // Near 1.0 the f32 step can round to nothing before `SNAP`; treat that as arrived too.
+            self.current = if d.abs() < SNAP || n == self.current { self.target } else { n };
+        }
+        self.current
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VoiceParams {
+    /// Linear gain in `[0, 1]`; the voice starts at it (no ramp from silence).
     pub volume: f32,
     pub looping: bool,
     pub out_channels: Option<Vec<u32>>,
@@ -55,7 +107,8 @@ impl VoiceMirror {
 
 pub struct MixVoice {
     pub source: Box<dyn Source>,
-    pub volume: f32,
+    /// Voice gain; set `set_target` to change it smoothly.
+    pub volume: Smoothed,
     pub looping: bool,
     pub out_channels: Option<Vec<u32>>,
     /// One biquad per source channel (each needs its own state); allocated at construction.
@@ -87,7 +140,7 @@ impl MixVoice {
         mirror.cursor.store(source.cursor_frames(), Relaxed);
         MixVoice {
             source,
-            volume: params.volume,
+            volume: Smoothed::new(params.volume, sample_rate),
             looping: params.looping,
             out_channels: params.out_channels,
             filters: vec![filter; ch],
@@ -155,7 +208,7 @@ impl MixVoice {
         got
     }
 
-    fn mix_into(&mut self, out: &mut [f32], out_ch: usize, frames: usize, master: f32) {
+    fn mix_into(&mut self, out: &mut [f32], out_ch: usize, frames: usize) {
         let ch = self.filters.len();
         let filtered = !self.filters[0].is_none();
         let mut done = 0;
@@ -170,7 +223,7 @@ impl MixVoice {
                 } else {
                     1.0
                 };
-                let gain = self.volume * master * fade;
+                let gain = self.volume.next() * fade; // the one place voice gain is applied
                 let frame = &mut self.scratch[f * ch..(f + 1) * ch];
                 for (x, flt) in frame.iter_mut().zip(self.filters.iter_mut()) {
                     let s = if filtered { flt.process(*x) } else { *x };
@@ -225,9 +278,15 @@ pub fn route_into(voice_frame: &[f32], out_frame: &mut [f32], list: Option<&[u32
     }
 }
 
-/// Mixes every live voice into `out` (interleaved, `out_channels` wide), applies one `tanh`
-/// limiter on the summed bus, and measures channels 0 and 1. Finished voices add silence.
+/// `mix_block_smoothed` with a fixed master gain (no smoothing across calls).
 pub fn mix_block(voices: &mut [MixVoice], master_volume: f32, out: &mut [f32], out_channels: usize) -> BlockLevels {
+    mix_block_smoothed(voices, &mut Smoothed::new(master_volume, 48000), out, out_channels)
+}
+
+/// Mixes every live voice into `out` (interleaved, `out_channels` wide), applies the smoothed
+/// master gain and one `tanh` limiter on the summed bus, and measures channels 0 and 1.
+/// Finished voices add silence. The master smoother lives with the device bus.
+pub fn mix_block_smoothed(voices: &mut [MixVoice], master: &mut Smoothed, out: &mut [f32], out_channels: usize) -> BlockLevels {
     out.fill(0.0);
     if out_channels == 0 {
         return BlockLevels::default();
@@ -235,15 +294,16 @@ pub fn mix_block(voices: &mut [MixVoice], master_volume: f32, out: &mut [f32], o
     let frames = out.len() / out_channels;
     for v in voices.iter_mut() {
         if !v.finished {
-            v.mix_into(out, out_channels, frames, master_volume);
+            v.mix_into(out, out_channels, frames);
         }
         v.publish();
     }
 
     let (mut peak, mut sq) = ([0.0f32; 2], [0.0f32; 2]);
     for frame in out.chunks_exact_mut(out_channels) {
+        let g = master.next(); // settled: just the constant
         for (c, s) in frame.iter_mut().enumerate() {
-            *s = s.tanh();
+            *s = (*s * g).tanh();
             if c < 2 {
                 peak[c] = peak[c].max(s.abs());
                 sq[c] += *s * *s;

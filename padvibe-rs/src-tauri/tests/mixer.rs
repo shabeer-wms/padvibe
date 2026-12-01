@@ -1,5 +1,5 @@
 use padvibe_lib::audio::biquad::Filter;
-use padvibe_lib::audio::mixer::{mix_block, route_into, BlockLevels, MixVoice, Source, VoiceParams, SCRATCH_FRAMES};
+use padvibe_lib::audio::mixer::{mix_block, mix_block_smoothed, route_into, BlockLevels, MixVoice, Smoothed, Source, VoiceParams, SCRATCH_FRAMES};
 use padvibe_lib::model::FilterType;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -573,4 +573,130 @@ fn fade_in_waits_for_the_first_real_samples_after_an_underrun() {
     for (i, s) in out.iter().enumerate() {
         close(*s, (0.5 * i.min(10) as f32 / 10.0).tanh());
     }
+}
+
+// ---- Gain smoothing ----
+
+const SR: usize = 48000;
+const MS10: usize = SR / 100;
+
+/// A long constant-0.5 mono voice with its fade-in played out, at volume `vol`.
+fn dc_voice(vol: f32) -> MixVoice {
+    voice_no_fade(vec![0.5; SR * 4], 1, params(vol, false, None))
+}
+
+/// Mixes `frames` mono frames and returns the gain each sample was given (tanh undone, input 0.5).
+fn gains(v: &mut [MixVoice], master: &mut Smoothed, frames: usize) -> Vec<f32> {
+    let mut out = vec![0.0; frames];
+    mix_block_smoothed(v, master, &mut out, 1);
+    out.iter().map(|s: &f32| s.atanh() / 0.5).collect()
+}
+
+fn max_step(g: &[f32], prev: f32) -> f32 {
+    let mut p = prev;
+    let mut m = 0.0f32;
+    for &x in g {
+        m = m.max((x - p).abs());
+        p = x;
+    }
+    m
+}
+
+#[test]
+fn gain_step_has_no_zipper() {
+    let mut v = [dc_voice(0.0)];
+    let mut master = Smoothed::new(1.0, SR as u32);
+    gains(&mut v, &mut master, 256);
+    v[0].volume.set_target(1.0);
+    let g = gains(&mut v, &mut master, SR / 10); // 100 ms
+    assert!(g.windows(2).all(|w| w[1] >= w[0] - 1e-6), "ramp must be monotonic");
+    let limit = 1.5 / (0.010 * SR as f32);
+    let step = max_step(&g, 0.0);
+    assert!(step < limit, "largest step {step} >= {limit}");
+    assert!(g[SR * 50 / 1000 - 1] >= 0.99, "99 % within 50 ms, got {}", g[SR * 50 / 1000 - 1]);
+    assert!(g[0] > 0.0 && g[0] < 0.01, "starts the ramp at once, not with a jump: {}", g[0]);
+}
+
+#[test]
+fn midi_staircase_is_smooth() {
+    let delta = 1.0 / 127.0;
+    let mut v = [dc_voice(0.0)];
+    let mut master = Smoothed::new(1.0, SR as u32);
+    gains(&mut v, &mut master, 256);
+    let mut all = Vec::new();
+    for k in 1..=127 {
+        v[0].volume.set_target(k as f32 * delta);
+        all.extend(gains(&mut v, &mut master, MS10));
+    }
+    all.extend(gains(&mut v, &mut master, SR / 2));
+    assert!(all.windows(2).all(|w| w[1] >= w[0] - 1e-6), "staircase must ramp monotonically");
+    let step = max_step(&all, 0.0);
+    assert!(step < delta / 10.0, "largest sample step {step} vs one MIDI step {delta}");
+    assert!((all.last().unwrap() - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn new_voice_starts_at_target_gain() {
+    let mut v = [dc_voice(0.5)];
+    assert_eq!(v[0].volume.value(), 0.5);
+    assert!(v[0].volume.settled());
+    let mut master = Smoothed::new(1.0, SR as u32);
+    let g = gains(&mut v, &mut master, 256);
+    assert!(g.iter().all(|&x| (x - 0.5).abs() < 1e-5), "no ramp from silence: {:?}", &g[..4]);
+    // With the 10 ms fade-in on top, a fresh voice is fade-limited, never volume-limited.
+    let mut fresh = [voice(vec![0.5; 4800], 1, params(0.5, false, None))];
+    let mut out = [0.0; 480];
+    mix_block(&mut fresh, 1.0, &mut out, 1);
+    close(out[240], (0.5f32 * 0.5 * (240.0 / 480.0)).tanh());
+}
+
+#[test]
+fn master_volume_is_smoothed() {
+    let mut v = [dc_voice(1.0)];
+    let mut master = Smoothed::new(1.0, SR as u32);
+    gains(&mut v, &mut master, 256);
+    master.set_target(0.0);
+    let g = gains(&mut v, &mut master, SR / 5); // 200 ms
+    assert!(g.windows(2).all(|w| w[1] <= w[0] + 1e-6), "monotonic fall");
+    assert!(max_step(&g, 1.0) < 1.5 / (0.010 * SR as f32));
+    assert!(g[0] > 0.99, "no instant drop: {}", g[0]);
+    assert!(g[SR * 50 / 1000 - 1] <= 0.01, "settles within 50 ms");
+    assert_eq!(*g.last().unwrap(), 0.0);
+}
+
+#[test]
+fn smoother_settled_fast_path_is_exact() {
+    let mut v = [dc_voice(1.0)];
+    let mut master = Smoothed::new(1.0, SR as u32);
+    v[0].volume.set_target(0.3);
+    master.set_target(0.8);
+    for _ in 0..40 {
+        gains(&mut v, &mut master, MS10);
+    }
+    assert!(v[0].volume.settled() && master.settled(), "{} {}", v[0].volume.value(), master.value());
+    assert_eq!(v[0].volume.value().to_bits(), 0.3f32.to_bits());
+    assert_eq!(master.value().to_bits(), 0.8f32.to_bits());
+    let mut out = [0.0; 100];
+    mix_block_smoothed(&mut v, &mut master, &mut out, 1);
+    let want = ((0.5f32 * 0.3) * 0.8).tanh();
+    for s in out {
+        assert_eq!(s.to_bits(), want.to_bits(), "output equals input * gain exactly");
+    }
+}
+
+#[test]
+fn smoother_does_not_allocate() {
+    let mut v = vec![dc_voice(1.0), voice_no_fade(vec![0.2; 2000], 2, params(0.5, true, None))];
+    let mut master = Smoothed::new(1.0, SR as u32);
+    let mut out = vec![0.0f32; 700 * 2];
+    ALLOCS.with(|n| n.set(0));
+    ARMED.with(|a| a.set(true));
+    for i in 0..20 {
+        v[0].volume.set_target(if i % 2 == 0 { 0.0 } else { 1.0 });
+        v[1].volume.set_target((i % 5) as f32 / 4.0);
+        master.set_target((i % 3) as f32 / 2.0);
+        mix_block_smoothed(&mut v, &mut master, &mut out, 2);
+    }
+    ARMED.with(|a| a.set(false));
+    assert_eq!(ALLOCS.with(|n| n.get()), 0);
 }

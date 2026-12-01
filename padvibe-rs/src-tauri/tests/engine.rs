@@ -423,7 +423,7 @@ fn master_volume_scales_output() {
     r.started(id);
     close(last(&r.pump(1024)).0, 0.25f32.tanh());
     r.h.set_master_volume(1.0);
-    close(last(&r.pump(256)).0, 0.5f32.tanh());
+    close(last(&r.pump_blocks(RATE / 4)).0, 0.5f32.tanh()); // the master glides (10 ms), so let it settle
     r.h.set_master_volume(3.0); // clamped to 1
     close(last(&r.pump(256)).0, 0.5f32.tanh());
     r.h.set_master_volume(f32::NAN); // ignored
@@ -431,7 +431,47 @@ fn master_volume_scales_output() {
     // Per-voice volume applies live too.
     r.h.set_volume(&p, 0.2);
     assert!(r.barrier().is_empty()); // the engine has forwarded it to the callback
-    close(last(&r.pump(256)).0, 0.1f32.tanh());
+    close(last(&r.pump_blocks(RATE / 4)).0, 0.1f32.tanh());
+}
+
+/// Per-sample gain of the left channel of a constant-0.5 voice (tanh undone).
+fn left_gains(block: &[f32]) -> Vec<f32> {
+    block.chunks(2).map(|f| f[0].atanh() / 0.5).collect()
+}
+
+#[test]
+fn set_volume_and_master_take_effect_smoothly() {
+    let r = rig();
+    let p = r.wav("dc.wav", RATE * 4, 0.5);
+    let id = r.h.play(req(&p));
+    r.started(id);
+    r.pump_blocks(RATE / 10); // fade-in done, gain settled at 1
+    let limit = 1.5 / (0.010 * RATE as f32);
+    let ramp = |from: f32, to: f32, g: &[f32]| {
+        let (mut prev, mut step) = (from, 0.0f32);
+        for &x in g {
+            step = step.max((x - prev).abs());
+            assert!((x - from) * (to - from) >= -1e-6, "stays between {from} and {to}");
+            prev = x;
+        }
+        assert!(step < limit, "largest step {step}");
+        assert!((g[0] - from).abs() > 0.0 && (g[0] - from).abs() < 0.01, "ramp starts at once: {}", g[0]);
+    };
+    r.h.set_volume(&p, 0.0);
+    assert!(r.barrier().is_empty());
+    let g = left_gains(&r.pump(RATE / 5)); // one 200 ms block
+    ramp(1.0, 0.0, &g);
+    assert!(g.windows(2).all(|w| w[1] <= w[0] + 1e-6));
+    assert_eq!(*g.last().unwrap(), 0.0);
+    r.h.set_volume(&p, 1.0);
+    assert!(r.barrier().is_empty());
+    let g = left_gains(&r.pump(RATE / 5));
+    ramp(0.0, 1.0, &g);
+    assert!(g.windows(2).all(|w| w[1] >= w[0] - 1e-6));
+    r.h.set_master_volume(0.0);
+    let g = left_gains(&r.pump(RATE / 5));
+    ramp(1.0, 0.0, &g);
+    assert_eq!(*g.last().unwrap(), 0.0);
 }
 
 #[test]
