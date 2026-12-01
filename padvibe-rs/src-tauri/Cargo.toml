@@ -18,6 +18,9 @@ tracing-subscriber = { version = "=0.3.23", default-features = false, features =
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
 serde_json = "=1.0.154"
 symphonia = { version = "=0.6.1", default-features = false, features = ["mp3", "wav", "ogg", "vorbis", "flac", "pcm"] }
+rubato = "=5.1.0"
+rtrb = "=0.4.1"
+audioadapter-buffers = "=5.2.0"
 
 [dev-dependencies]
 tempfile = "=3.27.0"
