@@ -2,6 +2,7 @@ pub mod logging;
 pub mod model;
 pub mod paths;
 pub mod storage;
+pub mod timer;
 pub mod trigger_id;
 
 pub fn run() {
