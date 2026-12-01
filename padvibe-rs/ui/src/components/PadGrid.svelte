@@ -7,6 +7,7 @@
   import { gridColumns } from '../lib/format';
   import { onFileDrop, pushNotice, state as appState, transport } from '../lib/stores';
   import type { PadView } from '../lib/types';
+  import AddPadTile from './AddPadTile.svelte';
   import PadTile from './PadTile.svelte';
 
   let width = $state(0);
@@ -23,24 +24,31 @@
   const sections = $derived([
     { id: 'foreground', label: 'FOREGROUND', items: pads.filter((x) => !x.pad.isBackground) },
     { id: 'background', label: 'BACKGROUND', items: pads.filter((x) => x.pad.isBackground) },
-  ].filter((s) => s.id === 'foreground' || s.items.length > 0));
+  ]);
 
-  // After "Add pad": when the state arrives with one more pad in the same bank, scroll to it and
-  // focus its tile. The pad itself only ever comes from the `state` event, never from here.
-  let pendingAdd: { bank: string | undefined; count: number } | null = null;
-  function add() {
-    pendingAdd = { bank: bank?.id, count: pads.length };
-    const p = addPad();
-    p.catch(() => (pendingAdd = null)); // the toast comes from `act`
+  // After "Add pad": when the state arrives with one more pad in the same section of the same bank,
+  // scroll to it and focus its tile. The pad itself only ever comes from the `state` event, never
+  // from here. A pending add expires if no pad arrives (or the call fails).
+  let pendingAdd: { bank: string | undefined; background: boolean; count: number; timer: ReturnType<typeof setTimeout> } | null = null;
+  const clearPending = () => {
+    if (pendingAdd) clearTimeout(pendingAdd.timer);
+    pendingAdd = null;
+  };
+  function add(background: boolean) {
+    clearPending();
+    const mine = { bank: bank?.id, background, count: pads.filter((x) => x.pad.isBackground === background).length, timer: setTimeout(() => pendingAdd === mine && clearPending(), 5000) };
+    pendingAdd = mine;
+    const p = addPad(background);
+    p.catch(() => pendingAdd === mine && clearPending()); // the toast comes from `act`
     act(p);
   }
   $effect(() => {
-    const n = pads.length;
+    const items = sections.find((s) => s.id === (pendingAdd?.background ? 'background' : 'foreground'))?.items ?? [];
     if (!pendingAdd) return;
-    if (pendingAdd.bank !== bank?.id) pendingAdd = null;
-    else if (n > pendingAdd.count) {
-      pendingAdd = null;
-      const tile = document.querySelector<HTMLElement>(`[data-pad="${n - 1}"]`);
+    if (pendingAdd.bank !== bank?.id) clearPending();
+    else if (items.length > pendingAdd.count) {
+      clearPending();
+      const tile = document.querySelector<HTMLElement>(`[data-pad="${items[items.length - 1].i}"]`);
       tile?.scrollIntoView?.({ block: 'nearest' });
       tile?.querySelector<HTMLElement>('.hit')?.focus();
     }
@@ -73,12 +81,7 @@
         {#each s.items as x (x.i)}
           <PadTile pad={x.pad} index={x.i} canRemove={pads.length > 1} />
         {/each}
-        {#if s.id === 'foreground'}
-          <button class="add" aria-label="Add pad" onclick={add}>
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
-            <span>Add pad</span>
-          </button>
-        {/if}
+        <AddPadTile label={s.id === 'background' ? 'Add background pad' : 'Add pad'} onclick={() => add(s.id === 'background')} />
       </div>
     </section>
   {/each}
@@ -118,32 +121,5 @@
   .grid {
     display: grid;
     gap: 10px;
-  }
-  .add {
-    height: 132px;
-    box-sizing: border-box;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    border: 1px dashed var(--line2);
-    border-radius: var(--r-tile);
-    background: transparent;
-    color: var(--sec);
-    font: inherit;
-    font-size: 12.5px;
-    font-weight: 550;
-    cursor: pointer;
-  }
-  .add:hover,
-  .add:focus-visible {
-    border-color: var(--accent);
-    background: var(--raised);
-    color: var(--text);
-  }
-  .add:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: -2px;
   }
 </style>
