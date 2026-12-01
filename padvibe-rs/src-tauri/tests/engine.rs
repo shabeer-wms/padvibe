@@ -55,7 +55,7 @@ struct Rig {
 
 fn rig() -> Rig {
     let sink = Arc::new(NullSinkFactory::default());
-    let h = Engine::start(sink.clone() as Arc<dyn SinkFactory>, EngineSettings::default());
+    let h = Engine::start(sink.clone() as Arc<dyn SinkFactory>, EngineSettings::default()).unwrap();
     let ev = h.events();
     Rig { sink, h, ev, dir: tempfile::tempdir().unwrap() }
 }
@@ -63,8 +63,12 @@ fn rig() -> Rig {
 impl Rig {
     /// Mono f32 48 kHz wav of constant `value`.
     fn wav(&self, name: &str, frames: usize, value: f32) -> String {
+        self.wav_at(name, RATE as u32, frames, value)
+    }
+
+    fn wav_at(&self, name: &str, rate: u32, frames: usize, value: f32) -> String {
         let path = self.dir.path().join(name);
-        write_wav(&path, frames, value);
+        write_wav_at(&path, rate, frames, value);
         path.to_string_lossy().into_owned()
     }
 
@@ -120,7 +124,9 @@ impl Rig {
         self.h.play(req(&missing));
         self.h.play(req(&missing));
         let (mut fails, mut other) = (0, Vec::new());
+        let end = Instant::now() + TIMEOUT;
         while fails < 2 {
+            assert!(Instant::now() < end, "barrier not reached within 2 s");
             match self.next() {
                 EngineEvent::PlayFailed { path, .. } if path == missing => fails += 1,
                 e => other.push(e),
@@ -139,8 +145,23 @@ impl Rig {
     }
 }
 
+/// Asserts a natural end: `VoiceFinished` with `ended` and the cursor at the duration.
+fn assert_ended(e: EngineEvent, id: u64, path: &str, duration_s: f64) {
+    match e {
+        EngineEvent::VoiceFinished { voice, path: p, position_s, ended } => {
+            assert_eq!((voice, p.as_str(), ended), (id, path, true));
+            assert!((position_s - duration_s).abs() < 1e-9, "position {position_s}");
+        }
+        e => panic!("expected VoiceFinished, got {e:?}"),
+    }
+}
+
 fn write_wav(path: &Path, frames: usize, value: f32) {
-    let spec = hound::WavSpec { channels: 1, sample_rate: RATE as u32, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+    write_wav_at(path, RATE as u32, frames, value)
+}
+
+fn write_wav_at(path: &Path, rate: u32, frames: usize, value: f32) {
+    let spec = hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
     let mut w = hound::WavWriter::create(path, spec).unwrap();
     for _ in 0..frames {
         w.write_sample(value).unwrap();
@@ -184,7 +205,7 @@ fn play_emits_started_then_finished() {
     }
     let mut heard = false;
     let e = r.next_with(|| heard |= r.pump(256).iter().any(|s| *s != 0.0));
-    assert_eq!(e, EngineEvent::VoiceFinished { voice: id, path: p.clone() });
+    assert_ended(e, id, &p, 0.1);
     assert!(heard);
     assert!(r.h.snapshot().voices.is_empty());
     // VoiceFinished fires once.
@@ -274,7 +295,7 @@ fn seek_sets_cursor_and_clears_finished() {
     r.h.pause_reaper(false);
     // Playing again: not reaped while it runs, then finishes normally.
     assert!(r.barrier().is_empty());
-    assert_eq!(r.next_with(|| drop(r.pump(256))), EngineEvent::VoiceFinished { voice: id, path: p.clone() });
+    assert_ended(r.next_with(|| drop(r.pump(256))), id, &p, 0.1);
     // Seek past the end clamps to the duration (on a fresh voice, reaper paused again).
     r.h.pause_reaper(true);
     let id = r.h.play(req(&p));
@@ -302,13 +323,13 @@ fn loop_toggle_applies_live() {
     assert!(v.looping && v.position_s <= 0.1, "{v:?}");
     r.h.set_looping(&p, false);
     r.wait_snapshot(|s| !s.voices[0].looping);
+    // Deterministic in audio time: the callback goes silent within one loop length plus a block.
     let mut pumped = 0;
-    let e = r.next_with(|| {
-        r.pump(256);
+    while r.pump(256).iter().any(|s| *s != 0.0) {
         pumped += 256;
-    });
-    assert_eq!(e, EngineEvent::VoiceFinished { voice: id, path: p });
-    assert!(pumped <= 4800 + 256 * 40, "ended {pumped} frames after loop off");
+        assert!(pumped <= 4800 + 256, "still playing {pumped} frames after loop off");
+    }
+    assert_ended(r.next(), id, &p, 0.1);
 }
 
 #[test]
@@ -329,7 +350,7 @@ fn callback_never_removes_voices() {
     assert_eq!(snap.voices[0].voice, id);
     assert!((snap.voices[0].position_s - 0.05).abs() < 1e-9);
     r.h.pause_reaper(false);
-    assert_eq!(r.next(), EngineEvent::VoiceFinished { voice: id, path: p });
+    assert_ended(r.next(), id, &p, 0.05);
     assert!(r.h.snapshot().voices.is_empty());
 }
 
@@ -521,7 +542,9 @@ fn trigger_stop_storm_1000_cycles_does_not_deadlock() {
         let (mut started, mut finished, mut failed) = (HashSet::new(), HashSet::new(), 0usize);
         // The last play settles as started or as failed (all voice slots may still be in transit).
         let mut last_settled = false;
+        let end = Instant::now() + TIMEOUT;
         while !last_settled {
+            assert!(Instant::now() < end, "storm events did not settle within 2 s");
             match r.next() {
                 EngineEvent::VoiceStarted { voice, .. } => {
                     assert!(started.insert(voice));
@@ -537,7 +560,9 @@ fn trigger_stop_storm_1000_cycles_does_not_deadlock() {
             }
         }
         r.h.stop_all();
+        let end = Instant::now() + TIMEOUT;
         while finished.len() < started.len() {
+            assert!(Instant::now() < end, "stop_all did not finish every voice within 2 s");
             match r.next() {
                 EngineEvent::VoiceFinished { voice, .. } => assert!(finished.insert(voice), "finished twice: {voice}"),
                 e => panic!("{e:?}"),
@@ -547,7 +572,9 @@ fn trigger_stop_storm_1000_cycles_does_not_deadlock() {
         assert_eq!(started.len() + failed, 1001);
         assert!(r.h.snapshot().voices.is_empty());
         // Capacity comes back once the callback hands the stopped voices back.
+        let end = Instant::now() + TIMEOUT;
         loop {
+            assert!(Instant::now() < end, "voice capacity did not come back within 2 s");
             let id = r.h.play(req(&p));
             match r.next() {
                 EngineEvent::VoiceStarted { voice, .. } if voice == id => break,
@@ -557,4 +584,116 @@ fn trigger_stop_storm_1000_cycles_does_not_deadlock() {
         }
     });
     assert!(start.elapsed() < TIMEOUT, "storm took {:?}", start.elapsed());
+}
+
+#[test]
+fn stop_reports_the_final_cursor_and_not_ended() {
+    let r = rig();
+    let p = r.wav("long.wav", RATE * 2, 0.2);
+    let id = r.h.play(req(&p));
+    r.started(id);
+    r.pump_blocks(RATE / 2);
+    r.h.stop_path(&p);
+    match r.next() {
+        EngineEvent::VoiceFinished { voice, path, position_s, ended } => {
+            assert_eq!((voice, path.as_str(), ended), (id, p.as_str(), false));
+            assert!((position_s - 0.5).abs() <= 256.0 / RATE as f64, "position {position_s}");
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn start_seconds_starts_mid_file_and_clamps() {
+    let r = rig();
+    let p = r.wav("long.wav", RATE * 2, 0.2);
+    let play_at = |secs: f64| {
+        let mut q = req(&p);
+        q.start_seconds = secs;
+        let id = r.h.play(q);
+        r.started(id);
+        r.pump(256);
+        let pos = r.h.snapshot().voices.iter().find(|v| v.voice == id).unwrap().position_s;
+        r.h.stop_path(&p);
+        r.finished();
+        pos
+    };
+    let block = 256.0 / RATE as f64;
+    assert!((play_at(0.5) - (0.5 + block)).abs() < 1e-9);
+    assert!((play_at(-3.0) - block).abs() < 1e-9);
+    assert!((play_at(f64::NAN) - block).abs() < 1e-9);
+    assert!((play_at(99.0) - 2.0).abs() < 1e-9, "past the end clamps to the duration");
+}
+
+#[test]
+fn resampled_clip_is_cached_and_shared_across_plays() {
+    let r = rig();
+    let p = r.wav_at("cd.wav", 44100, 44100, 0.3); // 1 s at 44.1 kHz on a 48 kHz device
+    let a = r.h.play(req(&p));
+    r.started(a);
+    assert_eq!(r.h.resample_count(), 1);
+    let b = r.h.play(req(&p)); // a second pad, same path, while the first plays
+    r.started(b);
+    r.h.stop_path(&p);
+    r.finished();
+    r.finished();
+    let c = r.h.play(req(&p));
+    match r.next() {
+        EngineEvent::VoiceStarted { voice, duration_s, .. } => {
+            assert_eq!(voice, c);
+            assert!((duration_s - 1.0).abs() < 1e-3, "{duration_s}");
+        }
+        e => panic!("{e:?}"),
+    }
+    assert_eq!(r.h.resample_count(), 1, "no second resample at the same rate");
+    close(last(&r.pump(1024)).0, 0.3f32.tanh());
+    // unload evicts the resampled copy too.
+    r.h.unload(&p);
+    r.finished();
+    let d = r.h.play(req(&p));
+    r.started(d);
+    assert_eq!(r.h.resample_count(), 2);
+}
+
+#[test]
+fn dropping_the_last_handle_stops_and_joins_the_engine_thread() {
+    let r = rig();
+    let p = r.wav("a.wav", RATE, 0.3);
+    let id = r.h.play(req(&p));
+    r.started(id);
+    let running = r.h.running_flag();
+    let clone = r.h.clone();
+    assert!(running.load(Ordering::SeqCst));
+    let Rig { h, ev, sink, dir } = r;
+    drop(h);
+    assert!(running.load(Ordering::SeqCst), "a clone still holds the engine");
+    let t = Instant::now();
+    drop(clone);
+    assert!(t.elapsed() < Duration::from_secs(1), "join took {:?}", t.elapsed());
+    assert!(!running.load(Ordering::SeqCst), "engine thread still running after the last handle dropped");
+    assert!(sink.pump(DEV, 16).is_empty(), "device stream closed on shutdown");
+    drop((ev, dir));
+}
+
+#[test]
+fn engine_panic_reports_error_and_marks_the_handle_dead() {
+    let r = rig();
+    let p = r.wav("a.wav", RATE, 0.3);
+    let id = r.h.play(req(&p));
+    r.started(id);
+    r.h.inject_panic();
+    match r.next() {
+        EngineEvent::EngineError(reason) => assert!(reason.contains("injected test panic"), "{reason}"),
+        e => panic!("{e:?}"),
+    }
+    let snap = r.h.snapshot();
+    assert!(snap.engine_dead && snap.voices.is_empty());
+    let id = r.h.play(req(&p));
+    assert!(id > 0);
+    assert_eq!(r.next(), EngineEvent::PlayFailed { path: p, reason: "audio engine stopped".into() });
+    // Exactly one EngineError.
+    assert!(r.ev.recv_timeout(Duration::from_millis(20)).is_err());
+    let running = r.h.running_flag();
+    drop(r);
+    assert!(!running.load(Ordering::SeqCst));
 }

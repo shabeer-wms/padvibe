@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
@@ -49,7 +49,9 @@ pub struct PlayRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineEvent {
     VoiceStarted { voice: u64, path: String, duration_s: f64 },
-    VoiceFinished { voice: u64, path: String },
+    /// `position_s` is the voice's cursor when it was removed (what a pause stores); `ended` is
+    /// true when it played to the end of its source, false when it was stopped.
+    VoiceFinished { voice: u64, path: String, position_s: f64, ended: bool },
     PlayFailed { path: String, reason: String },
     DevicesChanged,
     EngineError(String),
@@ -69,7 +71,20 @@ pub struct VoiceInfo {
 pub struct EngineSnapshot {
     pub voices: Vec<VoiceInfo>,
     pub levels: BlockLevels,
+    /// The engine thread died (an internal panic); nothing plays until it is restarted.
+    pub engine_dead: bool,
 }
+
+#[derive(Debug)]
+pub struct EngineStartError(pub std::io::Error);
+
+impl std::fmt::Display for EngineStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot start the audio engine thread: {}", self.0)
+    }
+}
+
+impl std::error::Error for EngineStartError {}
 
 #[derive(Clone, Debug)]
 pub struct EngineSettings {
@@ -93,6 +108,9 @@ enum Cmd {
     Volume(String, f32),
     Filter(String, FilterType, f32),
     Unload(String),
+    Quit,
+    #[doc(hidden)]
+    Panic,
 }
 
 /// What the engine thread sends a device callback. Nothing here frees memory when applied.
@@ -152,30 +170,65 @@ struct Table {
 struct Shared {
     table: Mutex<Table>,
     reaper_paused: AtomicBool,
+    dead: AtomicBool,
+    /// True while the engine thread runs.
+    running: Arc<AtomicBool>,
+    /// Mirror of the cache's resample counter (tests).
+    resamples: AtomicUsize,
 }
 
 fn lock(s: &Shared) -> MutexGuard<'_, Table> {
     s.table.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Cheap to clone. Dropping the last clone stops the engine thread and joins it.
 #[derive(Clone)]
 pub struct EngineHandle {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     tx: Sender<Cmd>,
+    /// Lets the handle itself report a play the dead engine cannot.
+    ev_tx: Sender<EngineEvent>,
     events: Receiver<EngineEvent>,
     shared: Arc<Shared>,
     master: Arc<AtomicU32>,
-    next_id: Arc<AtomicU64>,
+    next_id: AtomicU64,
+    thread: Option<JoinHandle<()>>,
+    /// Disconnects when the engine thread has finished.
+    exited: Receiver<()>,
+    join_timeout: Duration,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Cmd::Quit);
+        // Closing a real stream can block: wait at most the open deadline, then let it go.
+        match self.exited.recv_timeout(self.join_timeout) {
+            Err(RecvTimeoutError::Timeout) => {
+                tracing::error!(timeout = ?self.join_timeout, "audio engine thread did not stop; detaching it");
+            }
+            _ => {
+                if let Some(t) = self.thread.take() {
+                    let _ = t.join();
+                }
+            }
+        }
+    }
 }
 
 pub struct Engine;
 
 impl Engine {
-    /// Spawns the engine thread. It stops once every handle is dropped.
-    pub fn start(factory: Arc<dyn SinkFactory>, settings: EngineSettings) -> EngineHandle {
+    /// Spawns the engine thread. It stops (and is joined) when the last handle is dropped.
+    pub fn start(factory: Arc<dyn SinkFactory>, settings: EngineSettings) -> Result<EngineHandle, EngineStartError> {
         let (tx, rx) = unbounded();
         let (ev_tx, events) = unbounded();
-        let shared = Arc::new(Shared::default());
+        let (exited_tx, exited) = crossbeam_channel::bounded::<()>(0);
+        let shared = Arc::new(Shared { running: Arc::new(AtomicBool::new(true)), ..Default::default() });
         let master = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let join_timeout = settings.open_deadline;
         let mut worker = Worker {
             factory,
             settings,
@@ -183,13 +236,31 @@ impl Engine {
             devices: HashMap::new(),
             shared: shared.clone(),
             master: master.clone(),
-            events: ev_tx,
+            events: ev_tx.clone(),
         };
-        thread::Builder::new()
+        let running = shared.running.clone();
+        let thread = thread::Builder::new()
             .name("padvibe-engine".into())
-            .spawn(move || worker.run(rx))
-            .expect("spawn engine thread");
-        EngineHandle { tx, events, shared, master, next_id: Arc::new(AtomicU64::new(1)) }
+            .spawn(move || {
+                let _exited = exited_tx; // dropped last: tells the joiner we are done
+                worker.run(rx);
+                drop(worker); // devices (and their streams) close here, on this thread
+                running.store(false, SeqCst);
+            })
+            .map_err(EngineStartError)?;
+        Ok(EngineHandle {
+            inner: Arc::new(Inner {
+                tx,
+                ev_tx,
+                events,
+                shared,
+                master,
+                next_id: AtomicU64::new(1),
+                thread: Some(thread),
+                exited,
+                join_timeout,
+            }),
+        })
     }
 }
 
@@ -204,9 +275,14 @@ fn sane_volume(v: f32) -> f32 {
 
 impl EngineHandle {
     /// Returns the voice id at once; `VoiceStarted` (or `PlayFailed`) follows from the engine thread.
+    /// When the engine is dead the id is still returned, with an immediate `PlayFailed`.
     pub fn play(&self, req: PlayRequest) -> u64 {
-        let id = self.next_id.fetch_add(1, Relaxed);
-        self.send(Cmd::Play(id, req));
+        let id = self.inner.next_id.fetch_add(1, Relaxed);
+        if self.inner.shared.dead.load(SeqCst) {
+            let _ = self.inner.ev_tx.send(EngineEvent::PlayFailed { path: req.path, reason: "audio engine stopped".into() });
+        } else {
+            self.send(Cmd::Play(id, req));
+        }
         id
     }
 
@@ -238,7 +314,7 @@ impl EngineHandle {
     /// Clamped to 0..=1; non-finite values are ignored. Applies from the next block.
     pub fn set_master_volume(&self, v: f32) {
         if v.is_finite() {
-            self.master.store(v.clamp(0.0, 1.0).to_bits(), Relaxed);
+            self.inner.master.store(v.clamp(0.0, 1.0).to_bits(), Relaxed);
         }
     }
 
@@ -248,7 +324,10 @@ impl EngineHandle {
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
-        let t = lock(&self.shared);
+        if self.inner.shared.dead.load(SeqCst) {
+            return EngineSnapshot { engine_dead: true, ..Default::default() };
+        }
+        let t = lock(&self.inner.shared);
         let voices = t
             .voices
             .iter()
@@ -266,23 +345,41 @@ impl EngineHandle {
             rms_l: a.rms_l.max(b.rms_l),
             rms_r: a.rms_r.max(b.rms_r),
         });
-        EngineSnapshot { voices, levels }
+        EngineSnapshot { voices, levels, engine_dead: false }
     }
 
     /// Engine events. Receivers are clones of one queue: each event goes to one of them.
     pub fn events(&self) -> Receiver<EngineEvent> {
-        self.events.clone()
+        self.inner.events.clone()
     }
 
     /// Test hook: while paused, voices that ended stay listed (lets tests see who reaps them).
     #[doc(hidden)]
     pub fn pause_reaper(&self, paused: bool) {
-        self.shared.reaper_paused.store(paused, SeqCst);
+        self.inner.shared.reaper_paused.store(paused, SeqCst);
+    }
+
+    /// Test hook: true while the engine thread runs.
+    #[doc(hidden)]
+    pub fn running_flag(&self) -> Arc<AtomicBool> {
+        self.inner.shared.running.clone()
+    }
+
+    /// Test hook: whole-clip resamples the engine's cache has done.
+    #[doc(hidden)]
+    pub fn resample_count(&self) -> usize {
+        self.inner.shared.resamples.load(SeqCst)
+    }
+
+    /// Test hook: makes the engine thread panic.
+    #[doc(hidden)]
+    pub fn inject_panic(&self) {
+        self.send(Cmd::Panic);
     }
 
     fn send(&self, cmd: Cmd) {
-        // Fails only once the engine thread is gone; there is nobody left to tell.
-        let _ = self.tx.send(cmd);
+        // Fails only once the engine thread is gone; a dead engine is reported by `play`/`snapshot`.
+        let _ = self.inner.tx.send(cmd);
     }
 }
 
@@ -448,12 +545,36 @@ struct Worker {
 impl Worker {
     fn run(&mut self, rx: Receiver<Cmd>) {
         loop {
-            match rx.recv_timeout(TICK) {
-                Ok(cmd) => self.handle(cmd),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+            let step = catch_unwind(AssertUnwindSafe(|| {
+                match rx.recv_timeout(TICK) {
+                    Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => return false,
+                    Ok(cmd) => self.handle(cmd),
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                self.service();
+                true
+            }));
+            match step {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(panic) => {
+                    let reason = panic
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".into());
+                    tracing::error!(%reason, "audio engine thread panicked; engine stopped");
+                    self.shared.dead.store(true, SeqCst);
+                    self.emit(EngineEvent::EngineError(format!("audio engine stopped: {reason}")));
+                    // Plays already queued would otherwise vanish silently.
+                    while let Ok(cmd) = rx.try_recv() {
+                        if let Cmd::Play(_, req) = cmd {
+                            self.emit(EngineEvent::PlayFailed { path: req.path, reason: "audio engine stopped".into() });
+                        }
+                    }
+                    return;
+                }
             }
-            self.service();
         }
     }
 
@@ -493,23 +614,33 @@ impl Worker {
             }),
             Cmd::Volume(path, v) => self.for_path(&path, |e| AudioCmd::Volume(e.id, v)),
             Cmd::Filter(path, kind, hz) => self.for_path(&path, |e| AudioCmd::Filter(e.id, kind, hz, e.rate)),
+            Cmd::Quit => {}
+            Cmd::Panic => panic!("injected test panic"),
         }
     }
 
     fn play(&mut self, id: u64, req: &PlayRequest) -> Result<(), String> {
-        let loaded = self.cache.get_or_load(Path::new(&req.path)).map_err(|e| {
+        let path = Path::new(&req.path);
+        let failed = |e: DecodeError| {
             tracing::debug!(path = %req.path, error = %e, "decode failed");
             decode_reason(&e).to_string()
-        })?;
+        };
+        let loaded = self.cache.get_or_load(path).map_err(failed)?; // fail before opening a device
         let name = match &req.device_name {
             Some(n) => n.clone(),
             None => self.factory.default_name().ok_or("no audio output device")?,
         };
-        let dev = self.device(&name)?;
+        let rate = self.device(&name)?.rate;
+        // Resampled once per path and rate, then shared by every voice (counted in the cache budget).
+        let loaded = match loaded {
+            Loaded::Cached(d) if d.sample_rate != rate => self.cache.get_at_rate(path, rate).map_err(failed)?,
+            other => other,
+        };
+        self.shared.resamples.store(self.cache.resample_count(), SeqCst);
+        let dev = self.devices.get_mut(&name).expect("opened above");
         if dev.in_flight >= MAX_VOICES {
             return Err("too many sounds playing".into());
         }
-        let rate = dev.rate;
         let mut source: Box<dyn Source> = match loaded {
             Loaded::Cached(d) => Box::new(CachedSource::new(d, rate)),
             Loaded::Stream(info) => Box::new(StreamSource::open(info, rate, rate as usize).map_err(|_| "cannot read file")?),
@@ -551,6 +682,8 @@ impl Worker {
                 .map_err(|e| format!("cannot open output device: {e}"))?;
             lock(&self.shared).levels.push(levels);
             self.devices.insert(name.to_string(), dev);
+            let rates: Vec<u32> = self.devices.values().map(|d| d.rate).collect();
+            self.cache.retain_rates(&rates);
         }
         Ok(self.devices.get_mut(name).expect("just inserted"))
     }
@@ -582,7 +715,9 @@ impl Worker {
             if let Some(d) = self.devices.get_mut(&e.device) {
                 d.send(AudioCmd::Remove(e.id));
             }
-            self.emit(EngineEvent::VoiceFinished { voice: e.id, path: e.path });
+            let position_s = e.mirror.cursor_frames() as f64 / e.rate as f64;
+            let ended = e.ended();
+            self.emit(EngineEvent::VoiceFinished { voice: e.id, path: e.path, position_s, ended });
         }
     }
 
