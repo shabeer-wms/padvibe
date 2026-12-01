@@ -1,0 +1,48 @@
+name: padvibe-rs CI
+
+on:
+  push:
+    paths: ['padvibe-rs/**', '.github/workflows/padvibe-rs-ci.yml']
+  pull_request:
+    paths: ['padvibe-rs/**', '.github/workflows/padvibe-rs-ci.yml']
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-13, windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libasound2-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: padvibe-rs/ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: padvibe-rs/src-tauri
+
+      # The Tauri build script embeds ui/dist, so the UI is built before cargo test.
+      - name: UI build and tests
+        working-directory: padvibe-rs/ui
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Rust tests
+        working-directory: padvibe-rs/src-tauri
+        run: cargo test
