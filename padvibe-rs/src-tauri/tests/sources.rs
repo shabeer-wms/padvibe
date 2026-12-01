@@ -160,3 +160,142 @@ fn stream_source_drop_stops_decoder_thread() {
     assert!(t.elapsed() < Duration::from_secs(2));
     assert!(alive.upgrade().is_none(), "decoder thread still holds its state");
 }
+
+// ---- end of stream and abort ----
+
+/// Reads until the stream reports the end: `read` is 0 and `cursor >= total`. Returns the frames read.
+fn drain_to_end(s: &mut StreamSource) -> Vec<f32> {
+    let (mut all, mut buf) = (Vec::new(), [0.0; 256]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let n = s.read(&mut buf, 256);
+        all.extend_from_slice(&buf[..n]);
+        if n == 0 && s.cursor_frames() >= s.total_frames() {
+            return all;
+        }
+        assert!(Instant::now() < deadline, "never ended: cursor {} total {}", s.cursor_frames(), s.total_frames());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn ramp_samples(from: usize, to: usize) -> Vec<f32> {
+    (from..to).map(|i| i as f32 / 100000.0).collect()
+}
+
+#[test]
+fn truncated_file_ends_the_stream_at_the_frames_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = ramp_wav(dir.path(), 8000, 8000);
+    let len = std::fs::metadata(&info.path).unwrap().len();
+    std::fs::OpenOptions::new().write(true).open(&info.path).unwrap().set_len(44 + (len - 44) / 2).unwrap();
+    let mut s = StreamSource::open(info, 8000, 1024).unwrap();
+    assert_eq!(s.total_frames(), 8000);
+    let got = drain_to_end(&mut s);
+    assert!(got.len() > 0 && got.len() < 8000, "got {}", got.len());
+    assert_eq!(got, ramp_samples(0, got.len()));
+    assert_eq!((s.cursor_frames(), s.total_frames()), (got.len(), got.len()));
+    assert_eq!(s.read(&mut [0.0; 16], 16), 0);
+}
+
+#[test]
+fn header_claiming_too_many_frames_ends_the_stream_resampled_too() {
+    let dir = tempfile::tempdir().unwrap();
+    for device_rate in [8000, 16000] {
+        let mut info = ramp_wav(dir.path(), 8000, 4000);
+        info.frames = 6000;
+        let mut s = StreamSource::open(info, device_rate, 1024).unwrap();
+        let got = drain_to_end(&mut s);
+        assert_eq!(got.len(), 4000 * device_rate as usize / 8000);
+        assert_eq!((s.cursor_frames(), s.total_frames()), (got.len(), got.len()));
+    }
+}
+
+#[test]
+fn decode_failure_ends_the_stream_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = ramp_wav(dir.path(), 8000, 4000);
+    let path = info.path.clone();
+    let mut s = StreamSource::open_paused(info, 8000, 1024).unwrap();
+    std::fs::remove_file(path).unwrap(); // the decoder cannot open it once resumed
+    s.resume();
+    assert!(drain_to_end(&mut s).is_empty());
+    assert_eq!((s.cursor_frames(), s.total_frames()), (0, 0));
+}
+
+#[test]
+fn underrun_is_not_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut info = ramp_wav(dir.path(), 8000, 4000);
+    info.frames = 6000; // would end short, but only once the decoder has run
+    let mut s = StreamSource::open_paused(info, 8000, 1024).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(s.read(&mut [0.0; 64], 64), 0);
+    assert!(s.cursor_frames() < s.total_frames());
+    assert_eq!(s.total_frames(), 6000);
+    s.resume();
+    assert_eq!(drain_to_end(&mut s).len(), 4000);
+}
+
+#[test]
+fn seek_after_the_end_restarts_the_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut info = ramp_wav(dir.path(), 8000, 4000);
+    info.frames = 6000;
+    let mut s = StreamSource::open(info, 8000, 1024).unwrap();
+    assert_eq!(drain_to_end(&mut s).len(), 4000);
+    s.seek(1000);
+    assert!(s.cursor_frames() < s.total_frames(), "the ended state must not outlive the seek");
+    assert_eq!(drain_to_end(&mut s), ramp_samples(1000, 4000));
+    s.seek(5000); // past the real end: nothing to play, but it still ends
+    assert!(drain_to_end(&mut s).is_empty());
+    assert!(s.cursor_frames() >= s.total_frames());
+    s.seek(0);
+    assert_eq!(drain_to_end(&mut s), ramp_samples(0, 4000));
+}
+
+/// A big mono file whose skip phase takes seconds, resampled so the decoder has real work to do.
+fn big_file(dir: &Path) -> StreamInfo {
+    ramp_wav(dir, 48000, 48000 * 120)
+}
+
+/// Keeps polling `read` (it acknowledges a seek) while the decoder runs its skip.
+fn poll_reads(s: &mut StreamSource, ms: u64) {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        assert_eq!(s.read(&mut [0.0; 64], 64), 0, "deep seek target cannot have data yet");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn drop_during_seek_skip_returns_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = big_file(dir.path());
+    let near_end = scaled_total(&info, 44100) - 1000;
+    let mut s = StreamSource::open(info, 44100, 1024).unwrap();
+    s.seek(near_end);
+    poll_reads(&mut s, 200);
+    let t = Instant::now();
+    drop(s);
+    assert!(t.elapsed() < Duration::from_millis(500), "drop took {:?}", t.elapsed());
+}
+
+#[test]
+fn newer_seek_preempts_an_in_flight_skip() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = big_file(dir.path());
+    let near_end = scaled_total(&info, 44100) - 1000;
+    let mut s = StreamSource::open(info, 44100, 1024).unwrap();
+    s.seek(near_end);
+    poll_reads(&mut s, 200);
+    s.seek(0);
+    let t = Instant::now();
+    let mut buf = [0.0; 64];
+    read_some(&mut s, &mut buf);
+    assert!(buf[0].abs() < 0.001, "got stale audio {}", buf[0]); // the ramp starts at 0
+    assert!(t.elapsed() < Duration::from_millis(500), "seek took {:?}", t.elapsed());
+}
+
+fn scaled_total(info: &StreamInfo, device_rate: u32) -> usize {
+    (info.frames as u64 * device_rate as u64 / info.sample_rate as u64) as usize
+}

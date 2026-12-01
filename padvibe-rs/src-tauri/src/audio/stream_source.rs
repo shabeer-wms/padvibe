@@ -3,6 +3,7 @@
 
 use std::any::Any;
 use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
@@ -28,6 +29,11 @@ struct Shared {
     ack: AtomicU64,
     /// Last `gen` whose stale ring contents the reader discarded; the decoder waits for it.
     drained: AtomicU64,
+    /// `gen + 1` of the last run that ended (finished, failed or panicked); 0 before any.
+    /// Stored after `end_frames`, so a reader that sees it also sees the final count.
+    ended: AtomicU64,
+    /// Device-rate frames, counted from the file start, that the ended run produced.
+    end_frames: AtomicUsize,
 }
 
 impl Shared {
@@ -118,7 +124,7 @@ impl Source for StreamSource {
             self.synced = self.gen;
         }
         let ch = self.channels;
-        let n = frames.min(self.cons.slots() / ch).min(self.total.saturating_sub(self.cursor));
+        let n = frames.min(self.cons.slots() / ch).min(self.total_frames().saturating_sub(self.cursor));
         if n == 0 || self.cons.pop_entire_slice(&mut dst[..n * ch]).is_err() {
             return 0;
         }
@@ -137,8 +143,14 @@ impl Source for StreamSource {
         self.shared.gen.store(self.gen, Release);
     }
 
+    /// The header's frame count, cut down to what the file really holds once the decoder has
+    /// ended: the cursor then reaches it and the mixer ends the voice instead of waiting forever.
     fn total_frames(&self) -> usize {
-        self.total
+        if self.shared.ended.load(Acquire) == self.gen + 1 {
+            self.total.min(self.shared.end_frames.load(Relaxed))
+        } else {
+            self.total
+        }
     }
 
     fn channels(&self) -> usize {
@@ -178,9 +190,15 @@ fn decode_loop(info: StreamInfo, device_rate: u32, mut prod: Producer<f32>, shar
         shared.ack.store(gen, Release);
         shared.wait_ready(gen);
         if !shared.should_abort(gen) {
-            decode_from(&info, device_rate, ch, start, &mut prod, shared, gen);
+            let mut produced = 0;
+            // A panic must still end the stream, not leave the voice waiting on a dead thread.
+            let _ = catch_unwind(AssertUnwindSafe(|| decode_from(&info, device_rate, ch, start, &mut prod, shared, gen, &mut produced)));
+            if !shared.should_abort(gen) {
+                shared.end_frames.store(produced, Relaxed);
+                shared.ended.store(gen + 1, Release);
+            }
         }
-        // Finished (or failed): idle until a seek or drop.
+        // Ended (or aborted): idle until a seek or drop.
         while !shared.should_abort(gen) {
             thread::sleep(POLL);
         }
@@ -189,17 +207,32 @@ fn decode_loop(info: StreamInfo, device_rate: u32, mut prod: Producer<f32>, shar
 
 // ponytail: a seek re-decodes from the file start and drops `start` frames; add container
 // seeking if seeking deep into huge files feels slow.
-fn decode_from(info: &StreamInfo, device_rate: u32, ch: usize, start: usize, prod: &mut Producer<f32>, shared: &Shared, gen: u64) {
+#[allow(clippy::too_many_arguments)]
+fn decode_from(
+    info: &StreamInfo,
+    device_rate: u32,
+    ch: usize,
+    start: usize,
+    prod: &mut Producer<f32>,
+    shared: &Shared,
+    gen: u64,
+    produced: &mut usize,
+) {
     let mut rs = (info.sample_rate != device_rate).then(|| Resample::new(info.sample_rate, device_rate, ch));
     let mut skip = start * ch;
     let mut out: Vec<f32> = Vec::new();
     let mut feed = |data: &[f32], prod: &mut Producer<f32>| -> bool {
+        *produced += data.len() / ch;
         let cut = skip.min(data.len());
         skip -= cut;
         push_all(prod, &data[cut..], shared, gen)
     };
     let done = decode_blocks(&info.path, |block| {
         shared.wait_ready(gen);
+        // Also stops the skip phase, where nothing is pushed and `push_all` never looks.
+        if shared.should_abort(gen) {
+            return false;
+        }
         match rs.as_mut() {
             Some(rs) => {
                 out.clear();
