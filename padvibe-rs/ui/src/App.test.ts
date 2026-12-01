@@ -32,9 +32,7 @@ const press = (el: Element, init: KeyboardEventInit) =>
 describe('App keyboard wiring', () => {
   it('space_and_pad_keys_still_work_while_the_seek_slider_has_focus', async () => {
     const t = app();
-    document.querySelector('[data-pad]')!.dispatchEvent(new MouseEvent('mouseenter'));
-    flushSync();
-    const seek = document.querySelector<HTMLInputElement>('input[type=range][aria-label=Seek]')!;
+    const seek = document.querySelector<HTMLElement>('[role=slider][aria-label=Seek]')!;
     seek.focus();
     press(seek, { key: ' ' });
     await vi.waitFor(() => expect(t.calls.some((c) => c.cmd === 'stop_all')).toBe(true));

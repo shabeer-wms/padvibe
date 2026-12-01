@@ -80,4 +80,79 @@ describe('PadGrid', () => {
     expect(get(notices)).toEqual([]);
     dialogStack.set([]);
   });
+
+  it('add_tile_is_the_last_item_of_the_foreground_grid_only', () => {
+    mockTauri({ get_waveform: [] });
+    state.set(snapshot());
+    comp = mount(PadGrid, { target: document.body });
+    flushSync();
+    const add = document.querySelectorAll('[aria-label="Add pad"]');
+    expect(add).toHaveLength(1); // none in the background section
+    const fg = document.querySelector('[data-section=foreground] .grid')!;
+    expect(fg.lastElementChild).toBe(add[0]);
+    expect(add[0].tagName).toBe('BUTTON');
+    expect(add[0].textContent).toContain('Add pad');
+    expect(add[0].classList.contains('tile')).toBe(false); // layout code counts .tile as pads
+    expect(document.querySelector('[data-section=background] [aria-label="Add pad"]')).toBeNull();
+    expect(document.querySelector('[data-section=foreground] .count')!.textContent).toBe('2 / 3'); // not a pad
+  });
+
+  it('add_tile_click_calls_add_pad_and_does_not_append_locally', async () => {
+    const tauri = mockTauri({ get_waveform: [] });
+    state.set(snapshot());
+    comp = mount(PadGrid, { target: document.body });
+    flushSync();
+    document.querySelector<HTMLElement>('[aria-label="Add pad"]')!.click();
+    await vi.waitFor(() => expect(tauri.calls.filter((c) => c.cmd === 'add_pad')).toHaveLength(1));
+    flushSync();
+    expect(document.querySelectorAll('[data-pad]')).toHaveLength(5);
+  });
+
+  it('space_on_the_add_tile_adds_a_pad_instead_of_stopping_everything', async () => {
+    const tauri = mockTauri({ get_waveform: [] });
+    state.set(snapshot());
+    comp = mount(PadGrid, { target: document.body });
+    flushSync();
+    const add = document.querySelector<HTMLElement>('[aria-label="Add pad"]')!;
+    const stopAll = vi.fn();
+    window.addEventListener('keydown', stopAll); // App's window handler would turn Space into stop-all
+    add.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    window.removeEventListener('keydown', stopAll);
+    expect(stopAll).not.toHaveBeenCalled();
+    add.click(); // the browser's click that follows Space or Enter
+    await vi.waitFor(() => expect(tauri.calls.some((c) => c.cmd === 'add_pad')).toBe(true));
+  });
+
+  it('the_new_pad_is_focused_and_scrolled_into_view_when_the_state_has_one_more', async () => {
+    mockTauri({ get_waveform: [] });
+    const pads = [pad(), pad({ name: 'B' }), emptyPad()];
+    state.set(snapshot(pads));
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    comp = mount(PadGrid, { target: document.body });
+    flushSync();
+    document.querySelector<HTMLElement>('[aria-label="Add pad"]')!.click();
+    await Promise.resolve();
+    state.set(snapshot([...pads, emptyPad({ name: 'Pad 4' })]));
+    flushSync();
+    const tile3 = document.querySelector('[data-pad="3"]')!;
+    expect(document.activeElement).toBe(tile3.querySelector('.hit'));
+    expect(scroll).toHaveBeenCalledOnce();
+    // an unrelated later change does not steal focus again
+    (document.activeElement as HTMLElement).blur();
+    state.set(snapshot([...pads, emptyPad({ name: 'Pad 4' }), emptyPad({ name: 'Pad 5' })]));
+    flushSync();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('remove_is_disabled_in_the_menu_when_the_bank_has_one_pad', () => {
+    mockTauri({ get_waveform: [] });
+    state.set(snapshot([pad()]));
+    comp = mount(PadGrid, { target: document.body });
+    flushSync();
+    document.querySelector('[data-pad="0"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 5, clientY: 5 }));
+    flushSync();
+    const remove = [...document.querySelectorAll<HTMLButtonElement>('[role=menuitem]')].find((e) => e.textContent?.trim() === 'Remove pad')!;
+    expect(remove.disabled).toBe(true);
+  });
 });

@@ -8,7 +8,7 @@
   let { peaks, progress, tone = '' }: { peaks: number[] | null; progress: number; tone?: string } = $props();
 
   const STEP = 4;
-  const CENTER = 76;
+  const CENTER = 64; // clear of the name row above and the transport row below
   let canvas: HTMLCanvasElement;
   let w = $state(0);
   let h = $state(0);

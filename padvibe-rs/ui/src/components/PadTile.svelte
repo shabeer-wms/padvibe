@@ -5,7 +5,7 @@
 
 <script lang="ts">
   import {
-    assignFile, clearPad, playPad, renamePad, restartPad, seekPad, skipPad, stopPad,
+    assignFile, clearPad, playPad, removePad, renamePad, restartPad, seekPad, skipPad, stopPad,
   } from '../lib/api';
   import { act } from '../lib/act';
   import { confirm, openPadSettings, pickAudioFile } from '../lib/dialogs';
@@ -15,18 +15,23 @@
   import { padHue } from '../lib/theme';
   import type { PadView } from '../lib/types';
   import ContextMenu from './ContextMenu.svelte';
+  import SeekBar from './SeekBar.svelte';
+  import TileTransport from './TileTransport.svelte';
   import WaveformCanvas from './WaveformCanvas.svelte';
 
-  /** `pad` already carries the live transport state; `index` is its slot in the active bank. */
-  let { pad, index }: { pad: PadView; index: number } = $props();
+  /**
+   * `pad` already carries the live transport state; `index` is its slot in the active bank.
+   * `canRemove` is false for the only pad of a bank.
+   */
+  let { pad, index, canRemove = true }: { pad: PadView; index: number; canRemove?: boolean } = $props();
 
-  const COMPACT_BELOW = 150;
+  const COMPACT_BELOW = 150; // only restart and stop in the transport cluster
+  const ROOMY_FROM = 240; // below this, the cluster takes the room of the loop icon and the total time
   let width = $state(0);
   let hover = $state(false);
   let focused = $state(false);
   let renaming = $state(false);
   let menu = $state<{ x: number; y: number } | null>(null);
-  let scrub = $state<number | null>(null);
   let peaks = $state<number[] | null>(null);
   let renameInput = $state<HTMLInputElement>();
 
@@ -35,14 +40,16 @@
   const progress = $derived(
     active && pad.durationSeconds > 0 ? Math.min(1, pad.positionSeconds / pad.durationSeconds) : 0,
   );
-  const timeText = $derived(
-    active
-      ? `${formatTime(pad.positionSeconds)} / ${formatTime(pad.durationSeconds)}`
-      : formatTime(pad.durationSeconds),
-  );
-  // width 0 means "not measured yet", which is not compact
+  // width 0 means "not measured yet", which is neither compact nor tight
   const compact = $derived(width > 0 && width < COMPACT_BELOW);
-  const showExtras = $derived(!empty && !renaming && !compact && (hover || focused));
+  // The transport is never hover-only while the pad is playing or paused.
+  const showTransport = $derived(!empty && (pad.state !== 'stopped' || hover || focused));
+  const tight = $derived(showTransport && width > 0 && width < ROOMY_FROM);
+  const timeText = $derived(
+    active && !tight
+      ? `${formatTime(pad.positionSeconds)} / ${formatTime(pad.durationSeconds)}`
+      : formatTime(active ? pad.positionSeconds : pad.durationSeconds),
+  );
 
   // A derived string, so the effect re-runs when the path changes, not on every transport tick
   // that hands this tile a new `pad` object (which would reset and redraw the waveform each time).
@@ -91,12 +98,21 @@
   async function clear() {
     if (await confirm('Clear pad', `Remove "${pad.name}" from this pad?`, 'Clear')) act(clearPad(index));
   }
+  async function remove() {
+    const ok = await confirm(
+      'Remove pad',
+      'Remove this pad? Its sample is deleted from the library if no other pad uses it.',
+      'Remove',
+    );
+    if (ok) act(removePad(index));
+  }
 
   const menuItems = $derived([
     { label: empty ? 'Assign file' : 'Replace file', onselect: assign },
     { label: 'Rename', onselect: () => (renaming = true), disabled: empty },
     { label: 'Pad settings', onselect: () => openPadSettings(index) },
     { label: 'Clear pad', onselect: clear, disabled: empty, danger: true },
+    { label: 'Remove pad', onselect: remove, danger: true, disabled: !canRemove },
   ]);
 </script>
 
@@ -163,43 +179,38 @@
       {/if}
       {#if !empty}<span class="time">{timeText}</span>{/if}
       <span class="spacer"></span>
-      {#if pad.isLooping}
+      {#if pad.isLooping && !tight}
         <svg class="loop" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Loop"><path d="M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 0 1-3 3H3" /></svg>
+      {/if}
+      {#if showTransport}
+        <TileTransport
+          stopped={pad.state === 'stopped'}
+          narrow={compact}
+          onrestart={() => act(restartPad(index))}
+          onskip={(sec) => act(skipPad(index, sec))}
+          onstop={() => act(stopPad(index))}
+        />
       {/if}
     </div>
   </div>
 
-  <div class="progress" style:width="{Math.round(progress * 100)}%"></div>
-
-  {#if showExtras}
-    <div class="extras">
-      <div class="btns">
-        <button aria-label="Restart" onclick={() => act(restartPad(index))}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5v14M20 5L9 12l11 7z" /></svg>
-        </button>
-        <button aria-label="Back 5 seconds" onclick={() => act(skipPad(index, -5))}>−5s</button>
-        <button aria-label="Forward 5 seconds" onclick={() => act(skipPad(index, 5))}>+5s</button>
-        <button aria-label="Stop" onclick={() => act(stopPad(index))}>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2" /></svg>
-        </button>
-      </div>
-      <input
-        type="range"
-        min="0"
-        max="1000"
-        aria-label="Seek"
-        value={scrub ?? Math.round(progress * 1000)}
-        oninput={(e) => (scrub = Number(e.currentTarget.value))}
-        onchange={(e) => {
-          act(seekPad(index, Number(e.currentTarget.value) / 1000));
-          scrub = null;
-        }}
-      />
-    </div>
+  {#if !empty}
+    <SeekBar
+      progress={progress}
+      position={active ? pad.positionSeconds : 0}
+      duration={pad.durationSeconds}
+      onseek={(f) => act(seekPad(index, f))}
+      onskip={(sec) => act(skipPad(index, sec))}
+    />
   {/if}
 
   {#if menu}
-    <ContextMenu x={menu.x} y={menu.y} items={menuItems} onclose={() => (menu = null)} />
+    <ContextMenu
+      x={menu.x}
+      y={menu.y}
+      items={menuItems}
+      onclose={() => (menu = null)}
+    />
   {/if}
 </div>
 
@@ -252,7 +263,8 @@
   .content {
     position: absolute;
     inset: 0;
-    padding: 11px 11px 10px;
+    /* the bottom 16 px belong to the seek bar's hit area */
+    padding: 11px 11px 16px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -327,7 +339,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    height: 16px;
+    height: 24px;
     color: var(--sec);
   }
   .playing .glyph,
@@ -349,60 +361,5 @@
     50% {
       opacity: 1;
     }
-  }
-  .progress {
-    position: absolute;
-    left: 0;
-    bottom: 0;
-    height: 2px;
-    background: var(--wave-played);
-  }
-
-  .extras {
-    position: absolute;
-    left: 8px;
-    right: 8px;
-    top: 38px;
-    bottom: 30px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    border-radius: 8px;
-    background: color-mix(in srgb, var(--surface) 82%, transparent);
-    /* clicks on the empty overlay fall through to the tile's play target */
-    pointer-events: none;
-  }
-  .btns,
-  .extras input {
-    pointer-events: auto;
-  }
-  .btns {
-    display: flex;
-    gap: 6px;
-  }
-  .btns button {
-    min-width: 30px;
-    height: 26px;
-    padding: 0 6px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 7px;
-    border: 1px solid var(--line2);
-    background: var(--raised);
-    color: var(--text);
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    cursor: pointer;
-  }
-  .btns button:hover {
-    border-color: var(--accent);
-  }
-  .extras input[type='range'] {
-    width: 100%;
-    margin: 0;
-    accent-color: var(--accent);
   }
 </style>

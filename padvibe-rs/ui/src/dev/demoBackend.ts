@@ -8,13 +8,14 @@ import type { BankView, PadView, StateSnapshot, TransportSnapshot } from '../lib
 const dur = (s: string) => s.split(':').reduce((a, n) => a * 60 + Number(n), 0);
 const KEYS = 'QWERTYUIOPASD';
 
+const mk = (name: string, ext: string, d: string, over: Partial<PadView>): PadView => ({
+  name, path: name ? `/samples/${name}.${ext}` : null, color: null, isLooping: false,
+  keyboardShortcut: null, midiNote: null, volume: 1, isBackground: false, faderId: null,
+  deviceName: null, outputChannels: null, filterType: 'none', filterFrequency: 20000,
+  state: name ? 'stopped' : 'empty', positionSeconds: 0, durationSeconds: d ? dur(d) : 0, ...over,
+});
+
 function pads(names: string[], files: string[], durs: string[], bgNames: string[], bgDurs: string[]): PadView[] {
-  const mk = (name: string, ext: string, d: string, over: Partial<PadView>): PadView => ({
-    name, path: name ? `/samples/${name}.${ext}` : null, color: null, isLooping: false,
-    keyboardShortcut: null, midiNote: null, volume: 1, isBackground: false, faderId: null,
-    deviceName: null, outputChannels: null, filterType: 'none', filterFrequency: 20000,
-    state: name ? 'stopped' : 'empty', positionSeconds: 0, durationSeconds: d ? dur(d) : 0, ...over,
-  });
   const fg = Array.from({ length: 15 }, (_, i) =>
     mk(names[i] ?? '', files[i] ?? 'wav', durs[i] ?? '', {
       color: i, keyboardShortcut: names[i] ? (KEYS[i] ?? null) : null,
@@ -163,6 +164,15 @@ const handlers: Record<string, (a: any) => unknown> = {
   },
   clear_pad: ({ i }) => Object.assign(cur()[i], { path: null, name: '', state: 'empty', positionSeconds: 0, durationSeconds: 0, keyboardShortcut: null }),
   rename_pad: ({ i, name }) => { cur()[i].name = name; },
+  // Like the core: an empty pad named `Pad <n>` at the end of the bank, and removal shifts the rest up.
+  add_pad: () => {
+    const ps = cur();
+    ps.push({ ...mk('', 'wav', '', { color: ps.length }), name: `Pad ${ps.length + 1}` });
+  },
+  remove_pad: ({ i }) => {
+    if (cur().length < 2) throw new Error('Cannot remove the last pad of a bank');
+    cur().splice(i, 1);
+  },
   update_pad_volume: ({ i, volume }) => { cur()[i].volume = volume; },
   set_pad_looping: ({ i, on }) => { cur()[i].isLooping = on; },
   set_pad_background: ({ i, on }) => { cur()[i].isBackground = on; },
