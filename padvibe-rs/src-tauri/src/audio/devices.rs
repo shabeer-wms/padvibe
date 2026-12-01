@@ -8,10 +8,11 @@ use super::sink::DeviceInfo;
 pub const SELECT_RETRIES: usize = 10;
 pub const SELECT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Sorted by name, one entry per name (the first listed wins, so a device seen through two host
+/// Sorted by name (ignoring case), one entry per name (the first listed wins, so a device seen through two host
 /// APIs appears once), ids `0..n`.
 pub fn number_devices(mut raw: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
-    raw.sort_by(|a, b| a.name.cmp(&b.name)); // stable: keeps the listing order within a name
+    // Case-insensitive, the exact name breaking ties; stable, so the listing order holds within a name.
+    raw.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
     raw.dedup_by(|later, kept| later.name == kept.name);
     for (i, d) in raw.iter_mut().enumerate() {
         d.id = i as i64;
