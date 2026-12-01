@@ -76,6 +76,13 @@ describe('grabbing the thumb', () => {
     expect(d.move(rawFraction(54, 0, 100, 10, false), false)).toBeCloseTo(0.5);
   });
 
+  it('a_track_press_in_the_end_overhang_does_not_offset_later_moves', () => {
+    const d = new Drag(0.2, 1.05, false); // pressed past the top end: the value is 1
+    expect(d.value).toBe(1);
+    expect(d.move(0.95, false)).toBeCloseTo(0.95); // not 0.9
+    expect(new Drag(0.9, -0.1, false).move(0.1, false)).toBeCloseTo(0.1);
+  });
+
   it('grabbing_the_upper_edge_of_the_thumb_can_still_reach_the_top', () => {
     const d = new Drag(0.5, rawFraction(54, 0, 100, 10, false), false, true);
     expect(d.move(rawFraction(99, 0, 100, 10, false), false)).toBe(1);
@@ -117,6 +124,14 @@ describe('WheelAccumulator', () => {
     w.push(-30, false);
     expect(w.push(30, false)).toBe(0); // not -0: 30 px the other way is not a step either
   });
+  it('a_stale_remainder_is_dropped_after_150_ms_without_wheel_events', () => {
+    const w = new WheelAccumulator();
+    expect(w.push(-30, false, 1000)).toBe(0);
+    expect(w.push(-30, false, 1100)).toBeCloseTo(0.01); // 100 ms later: still the same gesture, 60 px
+    expect(w.push(-10, false, 1200)).toBe(0); // 20 + 10 px
+    expect(w.push(-30, false, 1400)).toBe(0); // 200 ms of silence: the 30 px are gone, so 30 px is no step
+  });
+
   it('is_capped_at_ten_percent_per_event', () => {
     const w = new WheelAccumulator();
     expect(w.push(-10000, false)).toBeCloseTo(0.1);

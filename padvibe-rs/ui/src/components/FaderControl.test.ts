@@ -290,7 +290,9 @@ describe('FaderControl', () => {
     expect(onvolume).not.toHaveBeenCalled(); // nothing on the press
     ptr(el, 'pointerup', 12, 100);
     expect(onvolume).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(500);
+    vi.advanceTimersByTime(450);
+    expect(onvolume).not.toHaveBeenCalled(); // an OS double-click interval is up to ~500 ms
+    vi.advanceTimersByTime(100);
     expect(onvolume.mock.calls).toEqual([[0.5]]);
     vi.advanceTimersByTime(2000);
     expect(el.getAttribute('aria-valuenow')).toBe('50'); // the held value is kept until the backend answers
@@ -383,5 +385,117 @@ describe('FaderControl', () => {
     unmount(comp!);
     comp = undefined;
     expect(onvolume.mock.calls).toEqual([[0.5]]);
+  });
+
+  // ---- a click waiting for the double-click interval -----------------------------------------
+  const click = (el: Element, y: number) => {
+    ptr(el, 'pointerdown', 12, y);
+    ptr(el, 'pointerup', 12, y);
+  };
+  const finite = (calls: unknown[][]) => calls.every((c) => Number.isFinite(c[0]));
+
+  it('two_track_clicks_300_ms_apart_send_only_the_second_exactly_once', () => {
+    const { el, onvolume } = setup({ value: 1 });
+    click(el, 100); // 0.5
+    vi.advanceTimersByTime(300);
+    click(el, 50); // 1 - 45/190
+    vi.advanceTimersByTime(3000);
+    frames.run();
+    expect(onvolume).toHaveBeenCalledTimes(1);
+    expect(onvolume.mock.calls[0][0]).toBeCloseTo(1 - 45 / 190, 3);
+    expect(finite(onvolume.mock.calls)).toBe(true);
+  });
+
+  it('two_track_clicks_350_ms_apart_never_send_a_null_when_the_hold_timer_runs_out', () => {
+    const { el, onvolume } = setup({ value: 1 });
+    click(el, 100);
+    vi.advanceTimersByTime(350);
+    click(el, 50);
+    vi.advanceTimersByTime(3000); // past the first timer, the hold timer and any orphan
+    expect(onvolume).toHaveBeenCalledTimes(1);
+    expect(finite(onvolume.mock.calls)).toBe(true);
+    expect(onvolume.mock.calls[0][0]).toBeCloseTo(1 - 45 / 190, 3);
+  });
+
+  it('a_click_then_a_key_step_within_the_window_sends_only_the_step', () => {
+    const { el, onvolume } = setup({ value: 1 });
+    click(el, 100);
+    vi.advanceTimersByTime(100);
+    key(el, 'ArrowUp');
+    vi.advanceTimersByTime(3000);
+    expect(onvolume.mock.calls).toEqual([[0.51]]);
+  });
+
+  it('a_click_then_unmount_within_the_window_sends_the_click_once', () => {
+    const { el, onvolume } = setup({ value: 1 });
+    click(el, 100);
+    vi.advanceTimersByTime(100);
+    unmount(comp!);
+    comp = undefined;
+    vi.advanceTimersByTime(3000);
+    expect(onvolume.mock.calls).toEqual([[0.5]]);
+  });
+
+  it('a_click_then_a_drag_within_the_window_sends_the_drag_not_the_click', () => {
+    const { el, onvolume } = setup({ value: 1 });
+    click(el, 100);
+    vi.advanceTimersByTime(100);
+    ptr(el, 'pointerdown', 12, 100); // on the thumb the click moved
+    ptr(el, 'pointermove', 12, 5);
+    ptr(el, 'pointerup', 12, 5);
+    vi.advanceTimersByTime(3000);
+    expect(onvolume.mock.calls).toEqual([[1]]);
+  });
+
+  it('a_click_then_a_still_grab_of_the_thumb_still_sends_the_click', () => {
+    const { el, onvolume } = setup({ value: 1 });
+    click(el, 100);
+    vi.advanceTimersByTime(100);
+    click(el, 100); // the second press of a slow double-click that never became one: no movement
+    vi.advanceTimersByTime(3000);
+    expect(onvolume.mock.calls).toEqual([[0.5]]);
+    expect(el.getAttribute('aria-valuenow')).toBe('50');
+  });
+
+  it('a_click_then_a_cancelled_press_keeps_the_click', () => {
+    const { el, onvolume } = setup({ value: 1 });
+    click(el, 100);
+    ptr(el, 'pointerdown', 12, 195);
+    ptr(el, 'pointercancel', 12, 195);
+    vi.advanceTimersByTime(3000);
+    expect(onvolume.mock.calls).toEqual([[0.5]]);
+  });
+
+  it('a_drag_that_never_gets_its_pointerup_does_not_block_the_next_grab', () => {
+    const { el, onvolume } = setup({ value: 0.5 });
+    ptr(el, 'pointerdown', 12, 100, { pointerId: 1 });
+    ptr(el, 'pointermove', 12, 50, { pointerId: 1 });
+    // the capture is gone (hidden mid-drag, capture failure) and no up ever came
+    el.hasPointerCapture = () => false;
+    ptr(el, 'pointerdown', 12, 195, { pointerId: 2 });
+    expect(el.getAttribute('aria-valuenow')).toBe('0');
+    ptr(el, 'pointermove', 12, 100, { pointerId: 2 });
+    ptr(el, 'pointerup', 12, 100, { pointerId: 2 });
+    expect(onvolume.mock.calls.at(-1)![0]).toBeCloseTo(0.5, 2);
+  });
+
+  it('a_new_press_with_the_same_pointer_id_replaces_a_stuck_drag', () => {
+    const { el } = setup({ value: 0.5 });
+    ptr(el, 'pointerdown', 12, 100);
+    ptr(el, 'pointerdown', 12, 195);
+    expect(el.getAttribute('aria-valuenow')).toBe('0');
+  });
+
+  it('a_wheel_remainder_is_dropped_after_150_ms_of_silence', () => {
+    const { el, onvolume } = setup();
+    wheel(el, -30);
+    vi.advanceTimersByTime(200);
+    wheel(el, -30); // would be 60 px, a step, if the first 30 px were still counted
+    frames.run();
+    expect(onvolume).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(50);
+    wheel(el, -30);
+    frames.run();
+    expect(onvolume.mock.calls.at(-1)![0]).toBeCloseTo(0.51);
   });
 });

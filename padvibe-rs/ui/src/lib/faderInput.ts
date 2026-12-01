@@ -44,7 +44,8 @@ export class Drag {
 
   constructor(start: number, frac: number, fine: boolean, relative = fine) {
     this.fine = fine;
-    this.last = this.anchorFrac = frac;
+    // a track press past an end jumps to the end: later moves count from the end, not the overhang
+    this.last = this.anchorFrac = relative ? frac : clamp01(frac);
     this.value = this.anchorValue = relative ? start : clamp01(frac);
   }
 
@@ -63,6 +64,8 @@ const LINE_PX = 40;
 const PAGE_PX = 400;
 /** Vertical wheel travel (px, down positive) that counts as one step. */
 const STEP_PX = 40;
+/** Without wheel events for this long the leftover of a gesture is forgotten. */
+const WHEEL_IDLE_MS = 150;
 
 /**
  * A wheel event as vertical pixels (lines and pages scaled), 0 when it should not count: no
@@ -76,14 +79,16 @@ export function wheelPixels(dx: number, dy: number, mode: number, shift: boolean
 
 /**
  * Turns wheel pixels into position changes: 1 % per 40 px (Shift 5 %), small deltas (trackpads)
- * accumulate, a change of direction drops the leftover, and one event moves at most 10 %.
+ * accumulate, a change of direction or a pause (150 ms) drops the leftover, and one event moves at most 10 %.
  * Scrolling up (negative) raises.
  */
 export class WheelAccumulator {
   private acc = 0;
+  private at = -Infinity;
 
-  push(px: number, shift: boolean): number {
-    if (Math.sign(px) !== Math.sign(this.acc)) this.acc = 0;
+  push(px: number, shift: boolean, now = Date.now()): number {
+    if (now - this.at > WHEEL_IDLE_MS || Math.sign(px) !== Math.sign(this.acc)) this.acc = 0;
+    this.at = now;
     this.acc += px;
     const steps = Math.trunc(this.acc / STEP_PX);
     if (!steps) return 0;

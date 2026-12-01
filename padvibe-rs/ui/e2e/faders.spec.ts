@@ -87,7 +87,7 @@ test('the_fader_follows_a_midi_sweep_in_small_steps_and_the_mouse_wins_while_it_
   await page.waitForTimeout(150);
   expect(await now(fader)).toBe(held);
   await page.mouse.up();
-  await page.waitForTimeout(900); // a click on the track is sent after the double-click interval
+  await page.waitForTimeout(1100); // a click on the track is sent after the double-click interval (500 ms)
   expect(await now(fader)).toBe(held); // last writer wins: the press wrote its value after the CC
   await page.evaluate(() => window.__padvibeDemo.midiCc(9, 127)); // and MIDI moves it again, no lock-out
   await expect.poll(() => now(fader)).toBe(100);
@@ -125,6 +125,7 @@ test('grabbing_the_thumb_off_centre_does_not_nudge_the_value', async ({ page }) 
   const fader = page.getByRole('slider', { name: 'Music volume' });
   await page.evaluate(() => window.__padvibeDemo.midiCc(7, 64));
   await expect.poll(() => now(fader)).toBe(50);
+  await page.waitForTimeout(300); // let the 80 ms ease finish so the thumb box is where it will stay
   await record(page, 'update_fader_volume');
   const t = await box(fader.locator('.thumb'));
   await page.mouse.move(t.x + 12, t.y + 1); // the top edge of the thumb

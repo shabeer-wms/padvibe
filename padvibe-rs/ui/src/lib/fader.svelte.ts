@@ -5,10 +5,11 @@ import { throttleFrame } from './throttle';
 /** After a release or a key/wheel step the local value is kept until the backend has had time to echo it. */
 const HOLD_MS = 300;
 /**
- * A click on the track (no drag) is sent only after this long: a double-click resets to unity and
- * must not send the click position first (a double-click mid-fader would dip the level).
+ * A click on the track (no drag) is sent only after this long (the usual OS double-click interval):
+ * a double-click resets to unity and must not send the click position first (a double-click
+ * mid-fader would dip the level).
  */
-const DBLCLICK_MS = 400;
+const DBLCLICK_MS = 500;
 
 export interface FaderOptions {
   /** The value from outside (a state snapshot), as a position 0..1. */
@@ -38,17 +39,34 @@ export function createFader(o: FaderOptions) {
 
   const send = throttleFrame(o.onvolume);
   let holdTimer: ReturnType<typeof setTimeout> | undefined;
-  let deferred: ReturnType<typeof setTimeout> | undefined;
+  // A track click waiting for the double-click interval: its value, and the timer that sends it.
+  // `clickValue` is set whenever a click is pending (the timer is paused while a new press is down).
+  let clickValue: number | null = null;
+  let clickTimer: ReturnType<typeof setTimeout> | undefined;
+  const stopClickTimer = () => {
+    clearTimeout(clickTimer);
+    clickTimer = undefined;
+  };
+  const armClick = () => {
+    stopClickTimer();
+    clickTimer = setTimeout(() => {
+      clickTimer = undefined;
+      if (clickValue === null) return;
+      emit(clickValue, true);
+      hold();
+    }, DBLCLICK_MS);
+  };
   const hold = () => {
     clearTimeout(holdTimer);
     holdTimer = setTimeout(() => {
-      if (!dragging) draft = null;
+      if (!dragging && clickValue === null) draft = null;
     }, HOLD_MS);
   };
-  /** Send a value (a newer one replaces a click that was waiting for the double-click interval). */
+  /** Send a value; it also replaces any click that was waiting. Never sends a non-number. */
   const emit = (v: number, now = false) => {
-    clearTimeout(deferred);
-    deferred = undefined;
+    stopClickTimer();
+    clickValue = null;
+    if (!Number.isFinite(v)) return;
     send(v);
     if (now) send.flush();
   };
@@ -59,7 +77,8 @@ export function createFader(o: FaderOptions) {
   };
   onDestroy(() => {
     clearTimeout(holdTimer);
-    if (deferred !== undefined && draft !== null) emit(draft);
+    if (clickValue !== null) emit(clickValue);
+    stopClickTimer();
     send.flush();
   });
 
@@ -99,8 +118,35 @@ export function createFader(o: FaderOptions) {
       };
     };
 
+    /** End the current drag (nothing is left behind: no drag, no capture state, no stale flags). */
+    const end = (cancelled: boolean) => {
+      drag = null;
+      dragging = false;
+      if (moved) {
+        emit(draft!, true);
+        hold();
+      } else if (jumped && !cancelled) {
+        // Wait out a possible double-click, which resets to unity without this value in between.
+        clickValue = draft;
+        armClick();
+      } else if (clickValue !== null) {
+        // a still grab or a cancelled press: the click made before it is still on its way
+        draft = clickValue;
+        armClick();
+      } else if (cancelled) draft = null;
+      else hold();
+    };
+
     const down = (e: PointerEvent) => {
-      if (e.button !== 0 || drag) return; // a second finger or button is ignored until the first ends
+      if (e.button !== 0) return;
+      if (drag) {
+        // Another finger or button is ignored while the first one drags, unless that drag is stuck:
+        // the same pointer pressing again, or a pointer that no longer has capture (no up arrived).
+        const stuck = e.pointerId === pointer || (!!node.hasPointerCapture && !node.hasPointerCapture(pointer!));
+        if (!stuck) return;
+        end(true);
+      }
+      stopClickTimer(); // a new press supersedes the waiting click's timer; end() re-arms or replaces it
       node.setPointerCapture?.(e.pointerId);
       pointer = e.pointerId;
       clearTimeout(holdTimer);
@@ -124,22 +170,7 @@ export function createFader(o: FaderOptions) {
     const finish = (e: PointerEvent, cancelled: boolean) => {
       if (!drag || e.pointerId !== pointer) return;
       if (e.type === 'pointerup') move(e);
-      drag = null;
-      dragging = false;
-      if (moved) {
-        emit(draft!, true);
-        hold();
-      } else if (jumped && !cancelled) {
-        // Wait out a possible double-click, which resets to unity without this value in between.
-        deferred = setTimeout(() => {
-          deferred = undefined;
-          emit(draft!, true);
-          hold();
-        }, DBLCLICK_MS);
-      } else {
-        if (cancelled) draft = null;
-        else hold();
-      }
+      end(cancelled);
     };
     const up = (e: PointerEvent) => finish(e, false);
     const cancel = (e: PointerEvent) => finish(e, true);
