@@ -4,6 +4,7 @@
   import { openSettings } from '../lib/dialogs';
   import { engineStatus, state as appState } from '../lib/stores';
   import BankTabs from './BankTabs.svelte';
+  import LogoMark from './LogoMark.svelte';
 
   let { ontogglemixer, mixerOpen = false }: { ontogglemixer: () => void; mixerOpen?: boolean } = $props();
 
@@ -28,7 +29,7 @@
 
 <header>
   <div class="brand">
-    <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="7" fill="var(--accent-solid)" /><rect x="5.5" y="5.5" width="5.5" height="5.5" rx="1.6" fill="white" /><rect x="13" y="5.5" width="5.5" height="5.5" rx="1.6" fill="white" opacity="0.5" /><rect x="5.5" y="13" width="5.5" height="5.5" rx="1.6" fill="white" opacity="0.5" /><rect x="13" y="13" width="5.5" height="5.5" rx="1.6" fill="white" /></svg>
+    <LogoMark size={18} />
     <span class="app-name">PadVibe</span>
   </div>
   <div class="sep"></div>
