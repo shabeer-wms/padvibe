@@ -2260,6 +2260,7 @@ name = "padvibe"
 version = "0.1.0"
 dependencies = [
  "audioadapter-buffers",
+ "crossbeam-channel",
  "hound",
  "rtrb",
  "rubato",

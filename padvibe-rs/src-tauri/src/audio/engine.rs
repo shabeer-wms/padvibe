@@ -1,0 +1,597 @@
+//! The audio engine. Callers talk to an `EngineHandle` that never blocks; one engine thread owns
+//! the cache, the sinks and every voice's lifetime; each device callback only mixes.
+//!
+//! Lessons kept from the old engine's wedges: the callback never ends a stream or a voice (it sets
+//! `finished` and writes silence), and it never frees memory: voices go back to the engine thread
+//! through a queue and are dropped there. `VoiceFinished` is emitted exactly once, when the engine
+//! removes the voice from its table (stop, unload or a reaped natural end).
+
+use std::collections::{HashMap, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use rtrb::{Consumer, Producer, PushError, RingBuffer};
+
+use super::cache::{AudioCache, Loaded};
+use super::decode::DecodeError;
+use super::mixer::{mix_block, BlockLevels, MixVoice, Source, VoiceMirror, VoiceParams};
+use super::sink::{OutputSink, RenderFn, SinkError, SinkFactory};
+use super::source::CachedSource;
+use super::stream_source::StreamSource;
+use crate::model::FilterType;
+
+/// How often the engine thread services voices when no command arrives.
+const TICK: Duration = Duration::from_millis(10);
+/// Voices one device holds at once, counting stopped ones not yet handed back.
+pub const MAX_VOICES: usize = 64;
+const CMD_QUEUE: usize = 1024;
+const CACHE_BUDGET: usize = 600 << 20;
+const STREAM_THRESHOLD: usize = 100 << 20;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayRequest {
+    pub path: String,
+    /// None: the system default device.
+    pub device_name: Option<String>,
+    pub volume: f32,
+    pub looping: bool,
+    pub output_channels: Option<Vec<u32>>,
+    pub filter_type: FilterType,
+    pub filter_hz: f32,
+    pub start_seconds: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineEvent {
+    VoiceStarted { voice: u64, path: String, duration_s: f64 },
+    VoiceFinished { voice: u64, path: String },
+    PlayFailed { path: String, reason: String },
+    DevicesChanged,
+    EngineError(String),
+    Wedged,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceInfo {
+    pub voice: u64,
+    pub path: String,
+    pub position_s: f64,
+    pub duration_s: f64,
+    pub looping: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EngineSnapshot {
+    pub voices: Vec<VoiceInfo>,
+    pub levels: BlockLevels,
+}
+
+#[derive(Clone, Debug)]
+pub struct EngineSettings {
+    pub buffer_frames: u32,
+    /// Longest a device open/close may take before the engine is declared wedged (Task 10).
+    pub open_deadline: Duration,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        EngineSettings { buffer_frames: 256, open_deadline: Duration::from_secs(5) }
+    }
+}
+
+enum Cmd {
+    Play(u64, PlayRequest),
+    StopPath(String),
+    StopAll,
+    Seek(String, f64),
+    Looping(String, bool),
+    Volume(String, f32),
+    Filter(String, FilterType, f32),
+    Unload(String),
+}
+
+/// What the engine thread sends a device callback. Nothing here frees memory when applied.
+enum AudioCmd {
+    Add(MixVoice),
+    Remove(u64),
+    Seek(u64, usize),
+    Looping(u64, bool),
+    Volume(u64, f32),
+    Filter(u64, FilterType, f32, u32),
+}
+
+/// Last block's levels, written by a callback.
+#[derive(Default)]
+struct Levels([AtomicU32; 4]);
+
+impl Levels {
+    fn store(&self, l: BlockLevels) {
+        for (a, v) in self.0.iter().zip([l.peak_l, l.peak_r, l.rms_l, l.rms_r]) {
+            a.store(v.to_bits(), Relaxed);
+        }
+    }
+
+    fn load(&self) -> BlockLevels {
+        let [a, b, c, d] = self.0.each_ref().map(|x| f32::from_bits(x.load(Relaxed)));
+        BlockLevels { peak_l: a, peak_r: b, rms_l: c, rms_r: d }
+    }
+}
+
+/// The engine's record of a voice; the audio thread's copy is the `MixVoice`.
+struct Entry {
+    id: u64,
+    path: String,
+    device: String,
+    rate: u32,
+    duration_s: f64,
+    looping: bool,
+    mirror: Arc<VoiceMirror>,
+    seeks_sent: u64,
+}
+
+impl Entry {
+    /// Ended in the callback, with every seek we sent already applied (a seek revives it).
+    fn ended(&self) -> bool {
+        self.mirror.seeks_applied() == self.seeks_sent && self.mirror.finished()
+    }
+}
+
+#[derive(Default)]
+struct Table {
+    voices: Vec<Entry>,
+    levels: Vec<Arc<Levels>>,
+}
+
+/// Read by `snapshot`. Held only for short, non-blocking work, never across a sink call.
+#[derive(Default)]
+struct Shared {
+    table: Mutex<Table>,
+    reaper_paused: AtomicBool,
+}
+
+fn lock(s: &Shared) -> MutexGuard<'_, Table> {
+    s.table.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone)]
+pub struct EngineHandle {
+    tx: Sender<Cmd>,
+    events: Receiver<EngineEvent>,
+    shared: Arc<Shared>,
+    master: Arc<AtomicU32>,
+    next_id: Arc<AtomicU64>,
+}
+
+pub struct Engine;
+
+impl Engine {
+    /// Spawns the engine thread. It stops once every handle is dropped.
+    pub fn start(factory: Arc<dyn SinkFactory>, settings: EngineSettings) -> EngineHandle {
+        let (tx, rx) = unbounded();
+        let (ev_tx, events) = unbounded();
+        let shared = Arc::new(Shared::default());
+        let master = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let mut worker = Worker {
+            factory,
+            settings,
+            cache: AudioCache::new(CACHE_BUDGET, STREAM_THRESHOLD),
+            devices: HashMap::new(),
+            shared: shared.clone(),
+            master: master.clone(),
+            events: ev_tx,
+        };
+        thread::Builder::new()
+            .name("padvibe-engine".into())
+            .spawn(move || worker.run(rx))
+            .expect("spawn engine thread");
+        EngineHandle { tx, events, shared, master, next_id: Arc::new(AtomicU64::new(1)) }
+    }
+}
+
+/// Non-finite volumes become silence; negative ones are 0.
+fn sane_volume(v: f32) -> f32 {
+    if v.is_finite() {
+        v.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+impl EngineHandle {
+    /// Returns the voice id at once; `VoiceStarted` (or `PlayFailed`) follows from the engine thread.
+    pub fn play(&self, req: PlayRequest) -> u64 {
+        let id = self.next_id.fetch_add(1, Relaxed);
+        self.send(Cmd::Play(id, req));
+        id
+    }
+
+    pub fn stop_path(&self, path: &str) {
+        self.send(Cmd::StopPath(path.into()));
+    }
+
+    pub fn stop_all(&self) {
+        self.send(Cmd::StopAll);
+    }
+
+    /// Clamped to `[0, duration]`; clears `finished` on a voice that ended but is not reaped yet.
+    pub fn seek_path(&self, path: &str, seconds: f64) {
+        self.send(Cmd::Seek(path.into(), seconds));
+    }
+
+    pub fn set_looping(&self, path: &str, on: bool) {
+        self.send(Cmd::Looping(path.into(), on));
+    }
+
+    pub fn set_volume(&self, path: &str, volume: f32) {
+        self.send(Cmd::Volume(path.into(), sane_volume(volume)));
+    }
+
+    pub fn set_filter(&self, path: &str, kind: FilterType, hz: f32) {
+        self.send(Cmd::Filter(path.into(), kind, hz));
+    }
+
+    /// Clamped to 0..=1; non-finite values are ignored. Applies from the next block.
+    pub fn set_master_volume(&self, v: f32) {
+        if v.is_finite() {
+            self.master.store(v.clamp(0.0, 1.0).to_bits(), Relaxed);
+        }
+    }
+
+    /// Stops the path's voices and drops its decoded audio from the cache.
+    pub fn unload(&self, path: &str) {
+        self.send(Cmd::Unload(path.into()));
+    }
+
+    pub fn snapshot(&self) -> EngineSnapshot {
+        let t = lock(&self.shared);
+        let voices = t
+            .voices
+            .iter()
+            .map(|e| VoiceInfo {
+                voice: e.id,
+                path: e.path.clone(),
+                position_s: e.mirror.cursor_frames() as f64 / e.rate as f64,
+                duration_s: e.duration_s,
+                looping: e.looping,
+            })
+            .collect();
+        let levels = t.levels.iter().map(|l| l.load()).fold(BlockLevels::default(), |a, b| BlockLevels {
+            peak_l: a.peak_l.max(b.peak_l),
+            peak_r: a.peak_r.max(b.peak_r),
+            rms_l: a.rms_l.max(b.rms_l),
+            rms_r: a.rms_r.max(b.rms_r),
+        });
+        EngineSnapshot { voices, levels }
+    }
+
+    /// Engine events. Receivers are clones of one queue: each event goes to one of them.
+    pub fn events(&self) -> Receiver<EngineEvent> {
+        self.events.clone()
+    }
+
+    /// Test hook: while paused, voices that ended stay listed (lets tests see who reaps them).
+    #[doc(hidden)]
+    pub fn pause_reaper(&self, paused: bool) {
+        self.shared.reaper_paused.store(paused, SeqCst);
+    }
+
+    fn send(&self, cmd: Cmd) {
+        // Fails only once the engine thread is gone; there is nobody left to tell.
+        let _ = self.tx.send(cmd);
+    }
+}
+
+/// One open output stream, seen from the engine thread.
+struct Device {
+    _sink: Box<dyn OutputSink>,
+    rate: u32,
+    cmds: Producer<AudioCmd>,
+    /// Commands waiting for room in `cmds`, kept in order.
+    pending: VecDeque<AudioCmd>,
+    returned: Consumer<MixVoice>,
+    /// Voices sent and not yet handed back. Capped at MAX_VOICES, so the callback's voice list
+    /// and its return queue can never fill up.
+    in_flight: usize,
+}
+
+impl Device {
+    fn send(&mut self, cmd: AudioCmd) {
+        if self.pending.is_empty() {
+            match self.cmds.push(cmd) {
+                Ok(()) => return,
+                Err(PushError::Full(cmd)) => self.pending.push_back(cmd),
+            }
+        } else {
+            self.pending.push_back(cmd);
+        }
+    }
+
+    fn service(&mut self) {
+        while let Ok(voice) = self.returned.pop() {
+            drop(voice); // freed here, on the engine thread
+            self.in_flight -= 1;
+        }
+        while let Some(cmd) = self.pending.pop_front() {
+            if let Err(PushError::Full(cmd)) = self.cmds.push(cmd) {
+                self.pending.push_front(cmd);
+                break;
+            }
+        }
+    }
+}
+
+/// Opens a device stream. Touches no engine state, so it can move to a helper thread with a
+/// deadline (Task 10).
+fn open_device(factory: &dyn SinkFactory, name: &str, buffer_frames: u32, master: &Arc<AtomicU32>) -> Result<(Device, Arc<Levels>), SinkError> {
+    let (cmds, cmd_rx) = RingBuffer::new(CMD_QUEUE);
+    let (ret_tx, returned) = RingBuffer::new(MAX_VOICES);
+    let levels = Arc::new(Levels::default());
+    let channels = Arc::new(AtomicUsize::new(0));
+    let mut render = Render {
+        cmds: cmd_rx,
+        returned: ret_tx,
+        voices: Vec::with_capacity(MAX_VOICES),
+        master: master.clone(),
+        levels: levels.clone(),
+        channels: channels.clone(),
+    };
+    let f: RenderFn = Box::new(move |out| render.run(out));
+    let sink = factory.open(name, buffer_frames, f)?;
+    let (rate, ch) = (sink.sample_rate(), sink.channels());
+    if rate == 0 || ch == 0 {
+        return Err(SinkError::Open(format!("device reports {rate} Hz, {ch} channels")));
+    }
+    channels.store(ch as usize, Release);
+    Ok((Device { _sink: sink, rate, cmds, pending: VecDeque::new(), returned, in_flight: 0 }, levels))
+}
+
+/// State owned by one device callback. `run` must not allocate, free, lock, log or block.
+struct Render {
+    cmds: Consumer<AudioCmd>,
+    returned: Producer<MixVoice>,
+    voices: Vec<MixVoice>,
+    master: Arc<AtomicU32>,
+    levels: Arc<Levels>,
+    channels: Arc<AtomicUsize>,
+}
+
+impl Render {
+    fn run(&mut self, out: &mut [f32]) {
+        while let Ok(cmd) = self.cmds.pop() {
+            self.apply(cmd);
+        }
+        let master = f32::from_bits(self.master.load(Relaxed));
+        let lv = mix_block(&mut self.voices, master, out, self.channels.load(Acquire));
+        self.levels.store(lv);
+    }
+
+    fn voice(&mut self, id: u64) -> Option<&mut MixVoice> {
+        self.voices.iter_mut().find(|v| v.id == id)
+    }
+
+    fn apply(&mut self, cmd: AudioCmd) {
+        match cmd {
+            AudioCmd::Add(mut v) => {
+                if self.voices.len() < self.voices.capacity() {
+                    self.voices.push(v);
+                } else {
+                    // Unreachable given the engine's in-flight cap; end it so the engine reaps it.
+                    v.finished = true;
+                    v.publish();
+                    self.give_back(v);
+                }
+            }
+            AudioCmd::Remove(id) => {
+                if let Some(i) = self.voices.iter().position(|v| v.id == id) {
+                    let v = self.voices.swap_remove(i);
+                    self.give_back(v);
+                }
+            }
+            AudioCmd::Seek(id, frame) => {
+                if let Some(v) = self.voice(id) {
+                    v.seek(frame);
+                }
+            }
+            AudioCmd::Looping(id, on) => {
+                if let Some(v) = self.voice(id) {
+                    v.looping = on;
+                }
+            }
+            AudioCmd::Volume(id, vol) => {
+                if let Some(v) = self.voice(id) {
+                    v.volume = vol;
+                }
+            }
+            AudioCmd::Filter(id, kind, hz, rate) => {
+                if let Some(v) = self.voice(id) {
+                    v.set_filter(kind, hz, rate);
+                }
+            }
+        }
+    }
+
+    fn give_back(&mut self, v: MixVoice) {
+        if let Err(PushError::Full(v)) = self.returned.push(v) {
+            // ponytail: unreachable (in-flight voices <= queue size); leaking beats freeing here.
+            std::mem::forget(v);
+        }
+    }
+}
+
+/// Short reasons for the UI; details go to the log.
+fn decode_reason(e: &DecodeError) -> &'static str {
+    match e {
+        DecodeError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => "file not found",
+        DecodeError::Io(_) => "cannot read file",
+        DecodeError::Unsupported => "unsupported audio format",
+        DecodeError::Corrupt(_) => "corrupt or unreadable audio file",
+        DecodeError::Empty => "audio file is empty",
+    }
+}
+
+struct Worker {
+    factory: Arc<dyn SinkFactory>,
+    settings: EngineSettings,
+    cache: AudioCache,
+    // ponytail: devices stay open until the engine stops; closing idle ones comes with Task 10.
+    devices: HashMap<String, Device>,
+    shared: Arc<Shared>,
+    master: Arc<AtomicU32>,
+    events: Sender<EngineEvent>,
+}
+
+impl Worker {
+    fn run(&mut self, rx: Receiver<Cmd>) {
+        loop {
+            match rx.recv_timeout(TICK) {
+                Ok(cmd) => self.handle(cmd),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            self.service();
+        }
+    }
+
+    fn emit(&self, e: EngineEvent) {
+        // ponytail: unbounded; the controller drains it. Bound it if a stuck reader ever matters.
+        let _ = self.events.send(e);
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Play(id, req) => {
+                let played = catch_unwind(AssertUnwindSafe(|| self.play(id, &req)));
+                let failure = match played {
+                    Ok(Ok(())) => None,
+                    Ok(Err(reason)) => Some(reason),
+                    Err(_) => Some("could not play this file".to_string()),
+                };
+                if let Some(reason) = failure {
+                    tracing::warn!(path = %req.path, %reason, "play failed");
+                    self.emit(EngineEvent::PlayFailed { path: req.path, reason });
+                }
+            }
+            Cmd::StopPath(path) => self.remove_where(|e| e.path == path),
+            Cmd::StopAll => self.remove_where(|_| true),
+            Cmd::Unload(path) => {
+                self.remove_where(|e| e.path == path);
+                self.cache.evict(Path::new(&path));
+            }
+            Cmd::Seek(path, secs) => self.for_path(&path, |e| {
+                e.seeks_sent += 1;
+                // NaN and negatives go to 0; huge values saturate and the source clamps them.
+                AudioCmd::Seek(e.id, (secs.max(0.0) * e.rate as f64) as usize)
+            }),
+            Cmd::Looping(path, on) => self.for_path(&path, |e| {
+                e.looping = on;
+                AudioCmd::Looping(e.id, on)
+            }),
+            Cmd::Volume(path, v) => self.for_path(&path, |e| AudioCmd::Volume(e.id, v)),
+            Cmd::Filter(path, kind, hz) => self.for_path(&path, |e| AudioCmd::Filter(e.id, kind, hz, e.rate)),
+        }
+    }
+
+    fn play(&mut self, id: u64, req: &PlayRequest) -> Result<(), String> {
+        let loaded = self.cache.get_or_load(Path::new(&req.path)).map_err(|e| {
+            tracing::debug!(path = %req.path, error = %e, "decode failed");
+            decode_reason(&e).to_string()
+        })?;
+        let name = match &req.device_name {
+            Some(n) => n.clone(),
+            None => self.factory.default_name().ok_or("no audio output device")?,
+        };
+        let dev = self.device(&name)?;
+        if dev.in_flight >= MAX_VOICES {
+            return Err("too many sounds playing".into());
+        }
+        let rate = dev.rate;
+        let mut source: Box<dyn Source> = match loaded {
+            Loaded::Cached(d) => Box::new(CachedSource::new(d, rate)),
+            Loaded::Stream(info) => Box::new(StreamSource::open(info, rate, rate as usize).map_err(|_| "cannot read file")?),
+        };
+        let total = source.total_frames();
+        if req.start_seconds.is_finite() && req.start_seconds > 0.0 {
+            source.seek(((req.start_seconds * rate as f64) as usize).min(total));
+        }
+        let params = VoiceParams {
+            volume: sane_volume(req.volume),
+            looping: req.looping,
+            out_channels: req.output_channels.clone(),
+            filter_type: req.filter_type,
+            filter_freq: req.filter_hz,
+        };
+        let voice = MixVoice::new(id, source, params, rate);
+        let mirror = voice.mirror();
+        dev.send(AudioCmd::Add(voice));
+        dev.in_flight += 1;
+        let duration_s = total as f64 / rate as f64;
+        lock(&self.shared).voices.push(Entry {
+            id,
+            path: req.path.clone(),
+            device: name,
+            rate,
+            duration_s,
+            looping: req.looping,
+            mirror,
+            seeks_sent: 0,
+        });
+        self.emit(EngineEvent::VoiceStarted { voice: id, path: req.path.clone(), duration_s });
+        Ok(())
+    }
+
+    /// The open device called `name`, opening it first if needed.
+    fn device(&mut self, name: &str) -> Result<&mut Device, String> {
+        if !self.devices.contains_key(name) {
+            let (dev, levels) = open_device(&*self.factory, name, self.settings.buffer_frames, &self.master)
+                .map_err(|e| format!("cannot open output device: {e}"))?;
+            lock(&self.shared).levels.push(levels);
+            self.devices.insert(name.to_string(), dev);
+        }
+        Ok(self.devices.get_mut(name).expect("just inserted"))
+    }
+
+    /// Sends one command per voice of `path`, built (and the entry updated) by `make`.
+    fn for_path(&mut self, path: &str, mut make: impl FnMut(&mut Entry) -> AudioCmd) {
+        let mut t = lock(&self.shared);
+        for e in t.voices.iter_mut().filter(|e| e.path == path) {
+            let cmd = make(e);
+            if let Some(d) = self.devices.get_mut(&e.device) {
+                d.send(cmd);
+            }
+        }
+    }
+
+    /// Takes matching voices out of the table, tells their callbacks to hand them back, and
+    /// emits `VoiceFinished` for each (the only place it is emitted).
+    fn remove_where(&mut self, pred: impl Fn(&Entry) -> bool) {
+        let gone: Vec<Entry> = {
+            let mut t = lock(&self.shared);
+            if !t.voices.iter().any(&pred) {
+                return;
+            }
+            let (gone, keep) = std::mem::take(&mut t.voices).into_iter().partition(&pred);
+            t.voices = keep;
+            gone
+        };
+        for e in gone {
+            if let Some(d) = self.devices.get_mut(&e.device) {
+                d.send(AudioCmd::Remove(e.id));
+            }
+            self.emit(EngineEvent::VoiceFinished { voice: e.id, path: e.path });
+        }
+    }
+
+    fn service(&mut self) {
+        for d in self.devices.values_mut() {
+            d.service();
+        }
+        if !self.shared.reaper_paused.load(SeqCst) {
+            self.remove_where(Entry::ended);
+        }
+    }
+}

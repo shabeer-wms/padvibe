@@ -1,7 +1,9 @@
 pub mod biquad;
 pub mod cache;
 pub mod decode;
+pub mod engine;
 pub mod mixer;
+pub mod sink;
 pub mod source;
 pub mod stream_source;
 pub mod waveform;
