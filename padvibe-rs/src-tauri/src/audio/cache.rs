@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use super::decode::{decode_blocks, probe_info, DecodeError, Decoded};
+use super::source::Resample;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamInfo {
@@ -21,6 +22,8 @@ pub enum Loaded {
 
 struct Entry {
     decoded: Arc<Decoded>,
+    /// The same audio resampled to device rates, built on demand and shared by every voice.
+    resampled: Vec<Arc<Decoded>>,
     mtime: SystemTime,
     size: u64,
     last_used: u64,
@@ -35,15 +38,30 @@ pub struct AudioCache {
     entries: HashMap<PathBuf, Entry>,
     total: usize,
     clock: u64,
+    resamples: usize,
 }
 
 fn bytes_of(d: &Decoded) -> usize {
     d.samples.len() * 4
 }
 
+fn entry_bytes(e: &Entry) -> usize {
+    bytes_of(&e.decoded) + e.resampled.iter().map(|r| bytes_of(r)).sum::<usize>()
+}
+
+/// Whole-clip resample (slow for long clips: engine thread only, once per path and rate).
+fn resample(d: &Decoded, rate: u32) -> Decoded {
+    let ch = (d.channels as usize).max(1);
+    let mut rs = Resample::new(d.sample_rate, rate, ch);
+    let mut out = Vec::with_capacity(d.samples.len() * rate as usize / d.sample_rate as usize + 1024 * ch);
+    rs.push(&d.samples[..d.frames * ch], &mut out);
+    rs.finish(&mut out);
+    Decoded { frames: out.len() / ch, samples: out.into(), channels: d.channels, sample_rate: rate }
+}
+
 impl AudioCache {
     pub fn new(budget_bytes: usize, stream_threshold_bytes: usize) -> Self {
-        Self { budget_bytes, stream_threshold_bytes, entries: HashMap::new(), total: 0, clock: 0 }
+        Self { budget_bytes, stream_threshold_bytes, entries: HashMap::new(), total: 0, clock: 0, resamples: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -110,17 +128,63 @@ impl AudioCache {
         let frames = samples.len() / channels as usize;
         let decoded = Arc::new(Decoded { samples: samples.into(), channels, sample_rate, frames });
         self.total += bytes_of(&decoded);
-        self.entries.insert(path.to_path_buf(), Entry { decoded: Arc::clone(&decoded), mtime, size, last_used: self.clock });
+        self.entries.insert(
+            path.to_path_buf(),
+            Entry { decoded: Arc::clone(&decoded), resampled: Vec::new(), mtime, size, last_used: self.clock },
+        );
+        self.trim();
+        Ok(Loaded::Cached(decoded))
+    }
+
+    /// Least recently used out until within budget; the newest entry always stays.
+    fn trim(&mut self) {
         while self.total > self.budget_bytes && self.entries.len() > 1 {
             let victim = self.entries.iter().min_by_key(|(_, e)| e.last_used).map(|(p, _)| p.clone()).unwrap();
             self.evict(&victim);
         }
-        Ok(Loaded::Cached(decoded))
+    }
+
+    /// `get_or_load`, with cached audio at `rate`: resampled once, then shared and counted in
+    /// the budget until the file changes, the entry is evicted, or `retain_rates` drops the rate.
+    pub fn get_at_rate(&mut self, path: &Path, rate: u32) -> Result<Loaded, DecodeError> {
+        let d = match self.get_or_load(path)? {
+            Loaded::Cached(d) if d.sample_rate != rate && rate > 0 => d,
+            other => return Ok(other),
+        };
+        if let Some(r) = self.entries.get(path).and_then(|e| e.resampled.iter().find(|r| r.sample_rate == rate)) {
+            return Ok(Loaded::Cached(Arc::clone(r)));
+        }
+        let r = Arc::new(resample(&d, rate));
+        self.resamples += 1;
+        if let Some(e) = self.entries.get_mut(path) {
+            e.resampled.push(Arc::clone(&r));
+            self.total += bytes_of(&r);
+            self.trim();
+        }
+        Ok(Loaded::Cached(r))
+    }
+
+    /// Drops resampled copies for rates no open device uses.
+    pub fn retain_rates(&mut self, rates: &[u32]) {
+        for e in self.entries.values_mut() {
+            e.resampled.retain(|r| {
+                let keep = rates.contains(&r.sample_rate);
+                if !keep {
+                    self.total -= bytes_of(r);
+                }
+                keep
+            });
+        }
+    }
+
+    /// Whole-clip resamples done so far.
+    pub fn resample_count(&self) -> usize {
+        self.resamples
     }
 
     pub fn evict(&mut self, path: &Path) {
         if let Some(e) = self.entries.remove(path) {
-            self.total -= bytes_of(&e.decoded);
+            self.total -= entry_bytes(&e);
         }
     }
 }

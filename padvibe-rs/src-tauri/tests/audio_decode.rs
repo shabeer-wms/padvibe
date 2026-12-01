@@ -305,3 +305,67 @@ fn waveform_100_points_normalized_with_block_max_abs() {
     // Lossy file with unknown frame count still produces points.
     assert_eq!(waveform(&fixture("tone_noxing.mp3"), 100).unwrap().0.len(), 100);
 }
+
+fn at_rate(cache: &mut AudioCache, p: &Path, rate: u32) -> Arc<Decoded> {
+    match cache.get_at_rate(p, rate).unwrap() {
+        Loaded::Cached(d) => d,
+        Loaded::Stream(_) => panic!("unexpected stream"),
+    }
+}
+
+#[test]
+fn resampled_audio_is_cached_per_rate_and_shared() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.wav");
+    sine_wav(&p, 8000); // 1 s at 8 kHz, 32000 bytes
+    let mut cache = AudioCache::new(1 << 20, 1 << 20);
+    let a = at_rate(&mut cache, &p, 16000);
+    assert_eq!((a.sample_rate, a.frames, a.channels), (16000, 16000, 1));
+    assert_eq!(cache.resample_count(), 1);
+    let b = at_rate(&mut cache, &p, 16000);
+    assert!(Arc::ptr_eq(&a, &b), "second play at the same rate shares the buffer");
+    assert_eq!(cache.resample_count(), 1);
+    // Same rate as the file: the decoded buffer itself, no resample.
+    let native = at_rate(&mut cache, &p, 8000);
+    assert!(Arc::ptr_eq(&native, &loaded(&mut cache, &p)));
+    assert_eq!(cache.resample_count(), 1);
+    // Counted in the budget: decoded + resampled.
+    assert_eq!(cache.total_bytes(), 32000 + 64000);
+    // Another rate is another buffer; dropping rates frees it.
+    let _ = at_rate(&mut cache, &p, 4000);
+    assert_eq!(cache.total_bytes(), 32000 + 64000 + 16000);
+    cache.retain_rates(&[16000]);
+    assert_eq!(cache.total_bytes(), 32000 + 64000);
+    assert!(Arc::ptr_eq(&a, &at_rate(&mut cache, &p, 16000)));
+    assert_eq!(cache.resample_count(), 2);
+}
+
+#[test]
+fn resampled_cache_invalidates_evicts_and_respects_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.wav");
+    sine_wav(&p, 8000);
+    let mut cache = AudioCache::new(1 << 20, 1 << 20);
+    let a = at_rate(&mut cache, &p, 16000);
+    // mtime change: decoded and resampled both rebuilt.
+    let f = std::fs::File::options().write(true).open(&p).unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+    drop(f);
+    let b = at_rate(&mut cache, &p, 16000);
+    assert!(!Arc::ptr_eq(&a, &b));
+    assert_eq!(cache.resample_count(), 2);
+    assert_eq!(cache.total_bytes(), 32000 + 64000);
+    // evict (what unload calls) frees both.
+    cache.evict(&p);
+    assert_eq!((cache.len(), cache.total_bytes()), (0, 0));
+    let _ = at_rate(&mut cache, &p, 16000);
+    assert_eq!(cache.resample_count(), 3);
+    // Budget: two files with their resampled copies (96000 bytes each) in a 150000 budget.
+    let q = dir.path().join("b.wav");
+    sine_wav(&q, 8000);
+    let mut small = AudioCache::new(150_000, 1 << 20);
+    let _ = at_rate(&mut small, &p, 16000);
+    let _ = at_rate(&mut small, &q, 16000);
+    assert_eq!(small.len(), 1, "older entry evicted with its resampled copy");
+    assert_eq!(small.total_bytes(), 96000);
+}
