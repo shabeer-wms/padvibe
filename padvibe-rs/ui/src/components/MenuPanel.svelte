@@ -2,6 +2,7 @@
   import { placeMenu, type Box } from '../lib/placeMenu';
   import type { MenuItem } from './ContextMenu.svelte';
   import MenuPanel from './MenuPanel.svelte';
+  import VolumeSlider from './VolumeSlider.svelte';
 
   /**
    * One menu level. The root sits at `anchor` (the pointer); a submenu sits beside its parent row
@@ -31,7 +32,7 @@
   const focusables = () =>
     [...el.children].flatMap((c) =>
       c.matches('button:not(:disabled)') ? [c as HTMLElement]
-        : c.matches('.vol') ? [c.querySelector<HTMLElement>('input')!] : [],
+        : c.matches('.vol') ? [c.querySelector<HTMLElement>('[role=slider]')!] : [],
     );
 
   $effect(() => {
@@ -99,25 +100,17 @@
     {#if item.kind === 'separator'}
       <div class="sep" role="separator"></div>
     {:else if item.kind === 'slider'}
-      {@const pct = drafts[i] ?? Math.round(item.value * 100)}
       <div class="vol" class:indent={hasChecks} data-i={i} role="none" onmouseenter={leave}>
         <span class="lbl" dir="auto">{item.label}</span>
-        <input
-          type="range"
-          min="0"
-          max="100"
-          step="5"
-          aria-label={item.label}
-          style:--p="{pct}%"
-          value={pct}
-          oninput={(e) => {
-            const v = Number(e.currentTarget.value);
-            drafts[i] = v;
-            item.onchange(v / 100);
-          }}
-          onchange={() => item.oncommit?.()}
+        <VolumeSlider
+          label={item.ariaLabel ?? item.label}
+          value={item.value}
+          onvolume={item.onchange}
+          size="sm"
+          menu
+          bind:shown={drafts[i]}
         />
-        <span class="val">{pct}%</span>
+        <span class="val">{Math.round((drafts[i] ?? item.value) * 100)}%</span>
       </div>
     {:else if item.kind === 'submenu'}
       <button
@@ -273,50 +266,5 @@
     width: 34px;
     text-align: end;
     flex: none;
-  }
-  .vol input {
-    --p: 0%;
-    flex: 1;
-    min-width: 88px;
-    height: 16px;
-    margin: 0;
-    padding: 0;
-    background: transparent;
-    -webkit-appearance: none;
-    appearance: none;
-    cursor: pointer;
-  }
-  .vol input::-webkit-slider-runnable-track {
-    height: 3px;
-    border-radius: 2px;
-    background: linear-gradient(to right, var(--accent) var(--p), var(--track) var(--p));
-  }
-  .vol input::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    width: 12px;
-    height: 12px;
-    margin-top: -4.5px;
-    border: 0;
-    border-radius: 6px;
-    background: var(--text);
-    box-shadow: var(--shadow-thumb);
-  }
-  .vol input::-moz-range-track {
-    height: 3px;
-    border-radius: 2px;
-    background: linear-gradient(to right, var(--accent) var(--p), var(--track) var(--p));
-  }
-  .vol input::-moz-range-thumb {
-    width: 12px;
-    height: 12px;
-    border: 0;
-    border-radius: 6px;
-    background: var(--text);
-    box-shadow: var(--shadow-thumb);
-  }
-  .vol input:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 3px;
-    border-radius: 2px;
   }
 </style>

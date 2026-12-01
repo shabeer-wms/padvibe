@@ -1,5 +1,6 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { box, key as sliderKey, manualFrames, ptr } from '../test/faderEvents';
 import ContextMenu from './ContextMenu.svelte';
 
 let comp: ReturnType<typeof mount> | undefined;
@@ -76,7 +77,7 @@ function rich(extra: Partial<Parameters<typeof mount>[1]['props'] & object> = {}
     { label: 'Stop', onselect: () => calls.push('stop'), disabled: true },
     { kind: 'separator' as const },
     { label: 'Loop', checked: true, onselect: () => calls.push('loop') },
-    { label: 'Volume', kind: 'slider' as const, value: 0.5, onchange: (v: number) => calls.push(`vol ${v}`), oncommit: () => calls.push('commit') },
+    { label: 'Volume', kind: 'slider' as const, ariaLabel: 'Applause volume', value: 0.5, onchange: (v: number) => calls.push(`vol ${v}`) },
     { label: 'Mixer fader', kind: 'submenu' as const, items: sub },
     { kind: 'separator' as const },
     { label: 'Remove pad', danger: true, onselect: () => calls.push('remove') },
@@ -100,9 +101,10 @@ describe('ContextMenu rich items', () => {
     expect(stop.getAttribute('aria-disabled')).toBe('true');
     expect(root.querySelector('.hint')!.textContent).toBe('W');
     expect(root.querySelector('.danger')!.textContent?.trim()).toBe('Remove pad');
-    const slider = root.querySelector<HTMLInputElement>('input[type=range]')!;
-    expect(slider.getAttribute('aria-label')).toBe('Volume');
-    expect(slider.value).toBe('50');
+    const slider = root.querySelector<HTMLElement>('.vol [role=slider]')!;
+    expect(slider.getAttribute('aria-label')).toBe('Applause volume');
+    expect(slider.getAttribute('aria-valuenow')).toBe('50');
+    expect(slider.getAttribute('aria-valuetext')).toBe('-18.1 dB');
     expect(root.querySelector('.vol .val')!.textContent).toBe('50%');
     const trigger = root.querySelector('[aria-haspopup=menu]')!;
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
@@ -122,7 +124,7 @@ describe('ContextMenu rich items', () => {
     key(root, 'ArrowDown');
     expect(document.activeElement?.getAttribute('aria-checked')).toBe('true'); // Stop is disabled: on to Loop
     key(root, 'ArrowDown');
-    expect(document.activeElement?.getAttribute('aria-label')).toBe('Volume');
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Applause volume');
     key(root, 'ArrowDown');
     expect(focusedLabel()).toContain('Mixer fader');
     key(root, 'End');
@@ -151,23 +153,40 @@ describe('ContextMenu rich items', () => {
     expect(document.activeElement).toBe(target);
   });
 
-  it('the_volume_slider_applies_live_and_keeps_the_menu_open_until_released', () => {
+  it('the_volume_slider_is_the_shared_slider_that_applies_live_per_frame_and_keeps_the_menu_open', () => {
+    const frames = manualFrames();
+    frames.install(vi);
     const { calls, onclose, root } = rich();
-    const slider = root.querySelector<HTMLInputElement>('input[type=range]')!;
-    slider.value = '65';
-    slider.dispatchEvent(new Event('input', { bubbles: true }));
-    flushSync();
-    expect(calls).toEqual(['vol 0.65']);
-    expect(root.querySelector('.vol .val')!.textContent).toBe('65%');
-    slider.dispatchEvent(new Event('change', { bubbles: true }));
-    expect(calls).toEqual(['vol 0.65', 'commit']);
+    const slider = root.querySelector<HTMLElement>('.vol [role=slider]')!;
+    expect(slider.closest('.vs')).toBe(slider); // VolumeSlider, not a native range input
+    expect(root.querySelector('input[type=range]')).toBeNull();
+    box(slider, 112, 16); // 12 px thumb: the centre travels 6..106
+    ptr(slider, 'pointerdown', 6, 8);
+    ptr(slider, 'pointermove', 56, 8);
+    ptr(slider, 'pointermove', 76, 8);
+    expect(calls).toEqual([]);
+    expect(root.querySelector('.vol .val')!.textContent).toBe('70%'); // follows at once
+    frames.run();
+    expect(calls).toEqual(['vol 0.7']);
+    ptr(slider, 'pointermove', 66, 8);
+    ptr(slider, 'pointerup', 66, 8);
+    expect(calls).toEqual(['vol 0.7', 'vol 0.6']); // the final call needs no frame
     expect(onclose).not.toHaveBeenCalled();
-    expect(slider.step).toBe('5'); // arrow keys move it by 5 %
+    vi.restoreAllMocks();
+  });
+
+  it('left_right_adjust_the_slider_by_one_percent', () => {
+    const { calls, root } = rich();
+    const slider = root.querySelector<HTMLElement>('.vol [role=slider]')!;
+    slider.focus();
+    sliderKey(slider, 'ArrowRight');
+    sliderKey(slider, 'ArrowLeft', { shiftKey: true });
+    expect(calls).toEqual(['vol 0.51', 'vol 0.46']);
   });
 
   it('up_and_down_leave_the_slider_for_the_neighbouring_rows', () => {
     const { calls, root } = rich();
-    const slider = root.querySelector<HTMLInputElement>('input[type=range]')!;
+    const slider = root.querySelector<HTMLElement>('.vol [role=slider]')!;
     slider.focus();
     key(slider, 'ArrowUp');
     expect(focusedLabel()).toBe('Loop');

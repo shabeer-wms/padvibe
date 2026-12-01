@@ -1,5 +1,6 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { box, ptr } from '../test/faderEvents';
 import { mockTauri } from '../test/mockTauri';
 import { emptyPad, pad, SCRIPT_NAMES } from '../test/fixtures';
 import type { PadView } from '../lib/types';
@@ -401,26 +402,24 @@ describe('PadTile', () => {
     expect(q('[role=menu]')).toBeNull(); // closes after an action
   });
 
-  it('menu_volume_applies_live_throttled_per_frame_with_a_final_call_and_stays_open', async () => {
+  it('menu_volume_is_the_shared_slider_applies_live_throttled_per_frame_with_a_final_call_and_stays_open', async () => {
     const tauri = mockTauri({ get_waveform: [] });
-    comp = mount(PadTile, { target: document.body, props: { pad: pad({ volume: 0.8 }), index: 3 } });
+    comp = mount(PadTile, { target: document.body, props: { pad: pad({ name: 'Applause', volume: 0.8 }), index: 3 } });
     flushSync();
     openMenu();
-    const slider = q<HTMLInputElement>('[role=menu] input[type=range]')!;
-    expect(slider.value).toBe('80');
-    const move = (v: number) => {
-      slider.value = String(v);
-      slider.dispatchEvent(new Event('input', { bubbles: true }));
-    };
+    const slider = q<HTMLElement>('[role=menu] [role=slider]')!;
+    expect(slider.getAttribute('aria-label')).toBe('Applause volume');
+    expect(slider.getAttribute('aria-valuenow')).toBe('80');
+    box(slider, 112, 16); // 12 px thumb: the centre travels 6..106
     const vols = () => tauri.calls.filter((c) => c.cmd === 'update_pad_volume').map((c) => c.args);
-    move(70);
-    move(60);
-    move(50); // three moves in a frame
+    ptr(slider, 'pointerdown', 6, 8);
+    ptr(slider, 'pointermove', 36, 8);
+    ptr(slider, 'pointermove', 56, 8); // three moves in a frame
     expect(vols()).toEqual([]);
     await frame();
     await vi.waitFor(() => expect(vols()).toEqual([{ i: 3, volume: 0.5 }]));
-    move(35);
-    slider.dispatchEvent(new Event('change', { bubbles: true })); // release flushes at once
+    ptr(slider, 'pointermove', 41, 8);
+    ptr(slider, 'pointerup', 41, 8); // release sends at once
     await vi.waitFor(() => expect(vols().at(-1)).toEqual({ i: 3, volume: 0.35 }));
     expect(q('[role=menu]')).not.toBeNull();
   });

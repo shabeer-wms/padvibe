@@ -14,6 +14,7 @@
   import { state as appState, transport } from '../../lib/stores';
   import { padHue } from '../../lib/theme';
   import type { FilterType } from '../../lib/types';
+  import VolumeSlider from '../VolumeSlider.svelte';
   import MidiLearn from './MidiLearn.svelte';
   import Modal from './Modal.svelte';
 
@@ -51,15 +52,13 @@
 
   // ---- playback ----
   // Dragging fires input far faster than the audio thread needs; one IPC per frame, last value on release.
-  const sendVolume = throttleFrame((v: number) => act(updatePadVolume(i, v)));
   const sendFilter = throttleFrame((type: FilterType, hz: number) => act(setPadFilter(i, type, hz)));
   onDestroy(() => {
-    sendVolume.flush();
     sendFilter.flush();
   });
 
-  let volumeDraft = $state<number | null>(null);
-  const volume = $derived(volumeDraft ?? p?.volume ?? 1);
+  // what the volume slider draws (the dragged value while dragging), for the percent label
+  let volume = $state(1);
   let scrub = $state<number | null>(null);
   const progress = $derived(
     live && live.durationSeconds > 0 ? Math.min(1, live.positionSeconds / live.durationSeconds) : 0,
@@ -239,23 +238,7 @@
             <span class="d-label">Volume</span>
             <span class="d-val">{Math.round(volume * 100)}%</span>
           </div>
-          <input
-            class="d-range"
-            type="range"
-            min="0"
-            max="100"
-            aria-label="Volume"
-            style:--p="{Math.round(volume * 100)}%"
-            value={Math.round(volume * 100)}
-            oninput={(e) => {
-              volumeDraft = Number(e.currentTarget.value) / 100;
-              sendVolume(volumeDraft);
-            }}
-            onchange={() => {
-              sendVolume.flush();
-              volumeDraft = null;
-            }}
-          />
+          <VolumeSlider label="{p.name || 'Pad'} volume" value={p.volume} onvolume={(v) => act(updatePadVolume(i, v))} bind:shown={volume} />
           {#if fader}
             <div class="d-note">
               Linked to the <span dir="auto">{fader.name}</span> fader. Moving the fader overwrites this value.

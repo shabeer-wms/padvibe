@@ -4,7 +4,6 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy } from 'svelte';
   import {
     addFader, assignFile, assignPadFader, clearPad, playPad, removePad, renamePad, restartPad,
     seekPad, setPadBackground, setPadLooping, skipPad, stopPad, updatePadVolume,
@@ -14,7 +13,6 @@
   import { formatTime } from '../lib/format';
   import { isComposing } from '../lib/keyboard';
   import { pushNotice, state as appState } from '../lib/stores';
-  import { throttleFrame } from '../lib/throttle';
   import { padHue } from '../lib/theme';
   import { transportLayout } from '../lib/transportLayout';
   import type { PadView } from '../lib/types';
@@ -119,10 +117,6 @@
     });
   }
 
-  // One IPC per frame while the menu's volume slider moves, the last value on release or close.
-  const sendVolume = throttleFrame((v: number) => act(updatePadVolume(index, v)));
-  onDestroy(() => sendVolume.flush());
-
   const faders = $derived($appState?.faders ?? []);
 
   const menuItems = $derived.by((): MenuItem[] => {
@@ -149,7 +143,13 @@
         checked: pad.isBackground,
         onselect: () => act(setPadBackground(index, !pad.isBackground)),
       },
-      { kind: 'slider', label: 'Volume', value: pad.volume, onchange: sendVolume, oncommit: () => sendVolume.flush() },
+      {
+        kind: 'slider',
+        label: 'Volume',
+        ariaLabel: `${pad.name || 'Pad'} volume`,
+        value: pad.volume,
+        onchange: (v) => act(updatePadVolume(index, v)),
+      },
       {
         kind: 'submenu',
         label: 'Mixer fader',

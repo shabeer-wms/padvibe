@@ -11,13 +11,14 @@
     /** Right-aligned mono text, e.g. a shortcut key. */
     hint?: string;
   }
-  /** `value` is 0..1. `onchange` fires on every move, `oncommit` once on release; the menu stays open. */
+  /** A volume slider: `value` is a fader position 0..1, `onchange` fires at most once a frame and once at the end; the menu stays open. */
   export interface SliderRow {
     kind: 'slider';
     label: string;
+    /** For screen readers, e.g. `Applause volume`; defaults to `label`. */
+    ariaLabel?: string;
     value: number;
     onchange: (v: number) => void;
-    oncommit?: () => void;
   }
   export interface SubmenuRow {
     kind: 'submenu';
