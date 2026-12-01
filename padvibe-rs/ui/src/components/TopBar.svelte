@@ -7,13 +7,17 @@
 
   let { ontogglemixer, mixerOpen = false }: { ontogglemixer: () => void; mixerOpen?: boolean } = $props();
 
+  // Only the browser demo defines this hook: there is no audio engine behind it, so say so.
+  const demo = '__padvibeDemo' in window;
   const engine = $derived($engineStatus);
   const ui = $derived(
-    engine?.status === 'error'
-      ? { cls: 'red', text: 'Engine error' }
-      : engine?.status === 'ready'
-        ? { cls: 'green', text: 'Engine ready' }
-        : { cls: 'amber', text: 'Engine starting…' },
+    demo
+      ? { cls: 'amber', text: 'Demo · sample data' }
+      : engine?.status === 'error'
+        ? { cls: 'red', text: 'Engine error' }
+        : engine?.status === 'ready'
+          ? { cls: 'green', text: 'Engine ready' }
+          : { cls: 'amber', text: 'Engine starting…' },
   );
   const device = $derived(
     engine?.deviceName ?? $appState?.settings.selectedAudioDeviceName ?? 'Default output',
@@ -31,7 +35,7 @@
   <BankTabs />
   <div class="grow"></div>
 
-  <button class="chip status {ui.cls}" title={engine?.message ?? ui.text} onclick={() => openSettings('diagnostics')}>
+  <button class="chip status {ui.cls}" title={demo ? 'No audio engine: sample data only' : (engine?.message ?? ui.text)} onclick={() => openSettings('diagnostics')}>
     <span class="dot"></span><span class="label">{ui.text}</span>
   </button>
   <button class="chip" aria-label="Audio output" title="{device} {rate}" onclick={() => openSettings('audio')}>

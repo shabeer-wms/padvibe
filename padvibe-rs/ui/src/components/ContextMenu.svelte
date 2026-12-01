@@ -1,28 +1,65 @@
 <script lang="ts" module>
-  export interface MenuItem {
+  /** A plain row, a toggle (`checked` set), a radio entry (`checked` + `radio`) or a row with a key hint. */
+  export interface ItemRow {
+    kind?: 'item';
     label: string;
     onselect: () => void;
     danger?: boolean;
     disabled?: boolean;
+    checked?: boolean;
+    radio?: boolean;
+    /** Right-aligned mono text, e.g. a shortcut key. */
+    hint?: string;
   }
+  /** A volume slider: `value` is a fader position 0..1, `onchange` fires at most once a frame and once at the end; the menu stays open. */
+  export interface SliderRow {
+    kind: 'slider';
+    label: string;
+    /** For screen readers, e.g. `Applause volume`; defaults to `label`. */
+    ariaLabel?: string;
+    value: number;
+    onchange: (v: number) => void;
+  }
+  export interface SubmenuRow {
+    kind: 'submenu';
+    label: string;
+    items: MenuItem[];
+  }
+  export type MenuItem = ItemRow | SliderRow | SubmenuRow | { kind: 'separator' };
 </script>
 
 <script lang="ts">
-  let { x, y, items, onclose }: { x: number; y: number; items: MenuItem[]; onclose: () => void } =
-    $props();
+  import MenuPanel from './MenuPanel.svelte';
 
-  let el: HTMLDivElement;
-  let left = $state(0);
-  let top = $state(0);
+  /**
+   * `returnTo` is where focus goes when the menu closes from the keyboard or after an action;
+   * by default the element that had focus when it opened.
+   */
+  let {
+    x,
+    y,
+    items,
+    onclose,
+    returnTo,
+  }: {
+    x: number;
+    y: number;
+    items: MenuItem[];
+    onclose: () => void;
+    returnTo?: () => HTMLElement | null | undefined;
+  } = $props();
+
+  let host: HTMLDivElement;
+  const opener = document.activeElement as HTMLElement | null;
+
+  function done(restoreFocus = true) {
+    onclose();
+    if (restoreFocus) (returnTo?.() ?? opener)?.focus?.();
+  }
 
   $effect(() => {
-    const r = el.getBoundingClientRect();
-    left = Math.max(4, Math.min(x, window.innerWidth - r.width - 4));
-    top = Math.max(4, Math.min(y, window.innerHeight - r.height - 4));
-    el.querySelector<HTMLElement>('button:not(:disabled)')?.focus();
-
     const outside = (e: PointerEvent) => {
-      if (el.contains(e.target as Node)) return;
+      if (host.contains(e.target as Node)) return;
       onclose();
       // A primary press is followed by a click that must not reach whatever is underneath
       // (e.g. play a pad). Right-click, Ctrl-click (macOS) and touch scrolls never click, so
@@ -43,79 +80,14 @@
       window.removeEventListener('resize', onclose);
     };
   });
-
-  function onkeydown(e: KeyboardEvent) {
-    e.stopPropagation();
-    if (e.key === 'Escape') return onclose();
-    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-    e.preventDefault();
-    const btns = [...el.querySelectorAll<HTMLElement>('button:not(:disabled)')];
-    const at = btns.indexOf(document.activeElement as HTMLElement);
-    btns[(at + (e.key === 'ArrowDown' ? 1 : -1) + btns.length) % btns.length]?.focus();
-  }
 </script>
 
-<div
-  bind:this={el}
-  class="menu"
-  role="menu"
-  tabindex="-1"
-  style:left="{left}px"
-  style:top="{top}px"
-  {onkeydown}
-  oncontextmenu={(e) => {
-    e.preventDefault();
-    e.stopPropagation();
-  }}
->
-  {#each items as item (item.label)}
-    <button
-      role="menuitem"
-      class:danger={item.danger}
-      disabled={item.disabled}
-      onclick={() => {
-        onclose();
-        item.onselect();
-      }}>{item.label}</button
-    >
-  {/each}
+<div bind:this={host} class="host">
+  <MenuPanel {items} anchor={{ left: x, right: x, top: y, bottom: y }} {done} autofocus />
 </div>
 
 <style>
-  .menu {
-    position: fixed;
-    z-index: 100;
-    min-width: 168px;
-    padding: 4px;
-    display: flex;
-    flex-direction: column;
-    background: var(--surface);
-    border: 1px solid var(--line2);
-    border-radius: var(--r-btn);
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
-  }
-  button {
-    height: 30px;
-    padding: 0 10px;
-    border: 0;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    font-size: 12.5px;
-    text-align: start;
-    cursor: pointer;
-  }
-  button:hover:not(:disabled),
-  button:focus-visible {
-    background: var(--raised);
-    outline: none;
-  }
-  button.danger {
-    color: var(--red);
-  }
-  button:disabled {
-    color: var(--ter);
-    cursor: default;
+  .host {
+    display: contents;
   }
 </style>

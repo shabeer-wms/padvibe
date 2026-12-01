@@ -27,15 +27,29 @@ export const isTypingTarget = (t: Element | null) =>
   );
 
 /**
+ * Focus is on a control that Space and Enter activate (a button, a menu row, a link): they belong
+ * to it, not to the window. Sliders do nothing with Space, and an element marked `data-space-stops`
+ * (a pad tile's click target) keeps Space as "stop all".
+ */
+export const isActivatableTarget = (t: EventTarget | null) => {
+  const c = (t as Element | null)?.closest?.(
+    'button, [role=button], [role=menuitem], [role=menuitemcheckbox], [role=menuitemradio], a[href], summary, select',
+  );
+  return !!c && !c.matches('[data-space-stops]');
+};
+
+/**
  * Map a key press to a transport action for the current bank's pads.
- * Space stops all, a pad's key plays or pauses it, Shift+key stops it.
+ * Space stops all, a pad's key plays or pauses it, Shift+key stops it. Space and Enter on a focused
+ * control are that control's (pad keys and Shift+key still work from anywhere outside text entry).
  */
 export function handleKey(
   e: KeyboardEvent,
   ctx: { editing: boolean; pads: PadView[] },
 ): KeyAction | null {
   if (ctx.editing || isComposing(e) || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return null;
-  if (e.key === ' ') return { type: 'stopAll' };
+  if (e.key === ' ') return isActivatableTarget(e.target) ? null : { type: 'stopAll' };
+  if (e.key === 'Enter' && isActivatableTarget(e.target)) return null;
   const k = keyOf(e);
   const i = ctx.pads.findIndex(
     (p) => p.state !== 'empty' && p.keyboardShortcut?.toUpperCase() === k,

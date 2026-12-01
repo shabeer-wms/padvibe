@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
+  import FaderControl from './FaderControl.svelte';
   import LevelMeter from './LevelMeter.svelte';
 
   interface Props {
@@ -12,24 +14,19 @@
   }
   let { name, volume, cc = '', master = false, meters, onvolume, onname }: Props = $props();
 
-  const H = 200;
-  const THUMB = 10;
-  let dragging = $state<number | null>(null);
-  const v = $derived(dragging ?? volume);
-
-  function setFrom(e: PointerEvent) {
-    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    dragging = Math.min(1, Math.max(0, 1 - (e.clientY - r.top - THUMB / 2) / (H - THUMB)));
-    onvolume(dragging);
+  // what the fader draws (the dragged value while dragging); starts at the stored one
+  // svelte-ignore state_referenced_locally
+  let shown = $state(volume);
+  // A mapped fader that moved without the mouse (a MIDI controller, the API) pulses its CC label.
+  let pulse = $state(false);
+  let pulseTimer: ReturnType<typeof setTimeout> | undefined;
+  function external() {
+    if (!cc) return;
+    pulse = true;
+    clearTimeout(pulseTimer);
+    pulseTimer = setTimeout(() => (pulse = false), 350);
   }
-  function onkeydown(e: KeyboardEvent) {
-    const step = e.key === 'PageUp' || e.key === 'PageDown' ? 0.1 : e.shiftKey ? 0.1 : 0.01;
-    const dir = e.key === 'ArrowUp' || e.key === 'ArrowRight' || e.key === 'PageUp' ? 1
-      : e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'PageDown' ? -1 : 0;
-    if (!dir) return;
-    e.preventDefault();
-    onvolume(Math.min(1, Math.max(0, Math.round((volume + dir * step) * 100) / 100)));
-  }
+  onDestroy(() => clearTimeout(pulseTimer));
 </script>
 
 <div class="strip" class:master>
@@ -39,34 +36,13 @@
     <div class="name" dir="auto">{name}</div>
   {/if}
   <div class="row">
-    <div
-      class="fader"
-      role="slider"
-      tabindex="0"
-      aria-label="{name} volume"
-      aria-orientation="vertical"
-      aria-valuemin="0"
-      aria-valuemax="100"
-      aria-valuenow={Math.round(v * 100)}
-      onpointerdown={(e) => {
-        e.currentTarget.setPointerCapture(e.pointerId);
-        setFrom(e);
-      }}
-      onpointermove={(e) => dragging !== null && setFrom(e)}
-      onpointerup={() => (dragging = null)}
-      onpointercancel={() => (dragging = null)}
-      {onkeydown}
-    >
-      <div class="track"></div>
-      <div class="fill" style:height="{Math.round(v * H)}px"></div>
-      <div class="thumb" style:top="{Math.round((1 - v) * (H - THUMB))}px"><i></i></div>
-    </div>
+    <FaderControl {name} value={volume} {onvolume} onexternal={external} bind:shown />
     {#each meters as m}
-      <LevelMeter channel={m.channel} scale={m.scale} height={H} />
+      <LevelMeter channel={m.channel} scale={m.scale} />
     {/each}
   </div>
-  <div class="pct">{Math.round(v * 100)}%</div>
-  <div class="cc">{cc}</div>
+  <div class="pct">{Math.round(shown * 100)}%</div>
+  <div class="cc" class:pulse>{cc}</div>
 </div>
 
 <style>
@@ -110,53 +86,6 @@
     gap: 6px;
     height: 200px;
   }
-  .fader {
-    position: relative;
-    width: 24px;
-    height: 200px;
-    cursor: pointer;
-    touch-action: none;
-    border-radius: 4px;
-  }
-  .fader:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-  .track,
-  .fill {
-    position: absolute;
-    left: 9px;
-    width: 6px;
-    border-radius: 3px;
-  }
-  .track {
-    top: 0;
-    height: 200px;
-    background: var(--track);
-  }
-  .fill {
-    bottom: 0;
-    background: var(--accent);
-  }
-  .thumb {
-    position: absolute;
-    left: 0;
-    width: 24px;
-    height: 10px;
-    box-sizing: border-box;
-    border-radius: 3px;
-    background: var(--thumb);
-    border: 1px solid var(--line2);
-  }
-  .thumb i {
-    position: absolute;
-    left: 4px;
-    right: 4px;
-    top: 3px;
-    height: 2px;
-    border-radius: 1px;
-    background: var(--accent);
-  }
   .pct {
     font-family: var(--font-mono);
     font-size: 11px;
@@ -167,5 +96,15 @@
     font-size: 10px;
     color: var(--ter);
     height: 12px;
+    transition: color 350ms ease-out;
+  }
+  .cc.pulse {
+    color: var(--accent);
+    transition: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .cc {
+      transition: none;
+    }
   }
 </style>

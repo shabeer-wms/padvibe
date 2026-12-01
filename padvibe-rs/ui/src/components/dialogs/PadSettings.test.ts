@@ -7,6 +7,7 @@ import {
 import { state, transport } from '../../lib/stores';
 import type { AudioDeviceView, MidiDeviceView, PadView, StateSnapshot } from '../../lib/types';
 import { emptyPad, pad, SCRIPT_NAMES } from '../../test/fixtures';
+import { box, key as sliderKey, ptr } from '../../test/faderEvents';
 import { mockTauri, type Handler } from '../../test/mockTauri';
 import BankTabs from '../BankTabs.svelte';
 import DialogHost from './DialogHost.svelte';
@@ -118,12 +119,19 @@ describe('PadSettings', () => {
     expect(top().textContent).toContain('Linked to the Music fader');
     expect(qa('[role=tab]').map((e) => e.textContent?.trim())).toEqual(['Playback', 'Triggers', 'Output']);
 
-    const vol = q<HTMLInputElement>('input[aria-label="Volume"]')!;
-    expect(vol.value).toBe('80');
+    const vol = q<HTMLElement>('[role=slider][aria-label="Applause volume"]')!;
+    expect(vol.closest('.vs')).toBe(vol); // the shared VolumeSlider
+    expect(vol.getAttribute('aria-valuenow')).toBe('80');
     expect(top().textContent).toContain('80%');
-    setInput(vol, 25);
+    box(vol, 116, 16); // 16 px thumb: the centre travels 8..108
+    ptr(vol, 'pointerdown', 33, 8);
+    ptr(vol, 'pointerup', 33, 8);
     await vi.waitFor(() => expect(t.lastArgs('update_pad_volume')).toEqual({ i: 0, volume: 0.25 }));
     expect(top().textContent).toContain('25%');
+    sliderKey(vol, 'ArrowUp', { shiftKey: true });
+    await vi.waitFor(() => expect(t.lastArgs('update_pad_volume')).toEqual({ i: 0, volume: 0.3 }));
+    vol.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    await vi.waitFor(() => expect(t.lastArgs('update_pad_volume')).toEqual({ i: 0, volume: 1 }));
 
     const loop = q('[role=switch][aria-label="Loop"]')!;
     expect(loop.getAttribute('aria-checked')).toBe('false');
@@ -164,7 +172,7 @@ describe('PadSettings', () => {
     flushSync();
     state.set(snap({ volume: 0.3, isLooping: true, name: 'Renamed' }));
     flushSync();
-    expect(q<HTMLInputElement>('input[aria-label="Volume"]')!.value).toBe('30');
+    expect(q('[role=slider][aria-label="Renamed volume"]')!.getAttribute('aria-valuenow')).toBe('30');
     expect(q('[role=switch][aria-label="Loop"]')!.getAttribute('aria-checked')).toBe('true');
     expect(q('.d-title')!.textContent).toBe('Renamed');
 
@@ -395,23 +403,25 @@ describe('PadSettings', () => {
     await vi.waitFor(() => expect(t.lastArgs('set_pad_filter')).toMatchObject({ i: 0, filterType: 'none' }));
   });
 
-  it('slider_drags_send_at_most_one_call_per_frame_and_a_final_one_on_change', async () => {
+  it('slider_drags_send_at_most_one_call_per_frame_and_a_final_one_on_release', async () => {
     const frames: FrameRequestCallback[] = [];
     vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => frames.push(cb));
     vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
     const t = setup({}, snap({ filterType: 'lowpass', filterFrequency: 1000 }));
     openPadSettings(0);
     flushSync();
-    const vol = q<HTMLInputElement>('input[aria-label="Volume"]')!;
-    for (const v of [10, 20, 30, 40]) setInput(vol, v);
+    const vol = q<HTMLElement>('[role=slider][aria-label="Applause volume"]')!;
+    box(vol, 116, 16);
+    ptr(vol, 'pointerdown', 18, 8);
+    for (const x of [28, 38, 48]) ptr(vol, 'pointermove', x, 8);
     await later();
     expect(calls(t, 'update_pad_volume')).toHaveLength(0);
     frames.splice(0).forEach((cb) => cb(0)); // one frame: one call, with the newest value
     await vi.waitFor(() => expect(calls(t, 'update_pad_volume')).toHaveLength(1));
     expect(t.lastArgs('update_pad_volume')).toEqual({ i: 0, volume: 0.4 });
-    setInput(vol, 55);
-    setInput(vol, 60);
-    setInput(vol, 60, 'change'); // release: the last value goes out without waiting for a frame
+    ptr(vol, 'pointermove', 63, 8);
+    ptr(vol, 'pointermove', 68, 8);
+    ptr(vol, 'pointerup', 68, 8); // release: the last value goes out without waiting for a frame
     await vi.waitFor(() => expect(calls(t, 'update_pad_volume')).toHaveLength(2));
     expect(t.lastArgs('update_pad_volume')).toEqual({ i: 0, volume: 0.6 });
     frames.splice(0).forEach((cb) => cb(0));
