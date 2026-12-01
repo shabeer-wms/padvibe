@@ -1,5 +1,7 @@
 use crate::model::{Pad, PadGroup};
 use crate::storage::SCHEMA_VERSION;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, Transaction};
 use serde_json::Value;
 use std::path::Path;
@@ -45,13 +47,25 @@ pub(super) fn create_v2(conn: &mut Connection) -> rusqlite::Result<()> {
 /// One transaction. Returns how many pads had a per-pad output device that was reset
 /// (device ids came from the old Python sidecar and mean nothing to the native engine).
 pub(super) fn v1_to_v2(conn: &mut Connection) -> rusqlite::Result<usize> {
+    // v1 stores linear gain; v2 stores fader positions p = cbrt(gain), clamped to [0, 1].
+    // NULL (and non-numeric) stays NULL so the loaders' default of 1.0 applies. Registered here
+    // because the bundled SQLite may lack the optional math functions.
+    conn.create_scalar_function("gain_to_position", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        Ok(match ctx.get_raw(0) {
+            ValueRef::Integer(i) => Some((i as f64).cbrt().clamp(0.0, 1.0)),
+            ValueRef::Real(r) => Some(if r.is_nan() { 0.0 } else { r.cbrt().clamp(0.0, 1.0) }),
+            _ => None,
+        })
+    })?;
     let tx = conn.transaction()?;
     tx.execute_batch(
         "ALTER TABLE pad_groups ADD COLUMN position INTEGER;
          UPDATE pad_groups SET position = (SELECT COUNT(*) FROM pad_groups g WHERE g.rowid < pad_groups.rowid);
          ALTER TABLE pads ADD COLUMN device_name TEXT;
          DELETE FROM pads WHERE id NOT IN (SELECT MIN(id) FROM pads GROUP BY group_id, idx);
-         CREATE UNIQUE INDEX pads_group_idx ON pads (group_id, idx);",
+         CREATE UNIQUE INDEX pads_group_idx ON pads (group_id, idx);
+         UPDATE pads SET volume = gain_to_position(volume);
+         UPDATE faders SET volume = gain_to_position(volume);",
     )?;
     let reset = tx.execute("UPDATE pads SET device_id = NULL, output_channels = NULL WHERE device_id IS NOT NULL", [])?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
