@@ -1,0 +1,324 @@
+//! Pad playback, volumes, engine events and the tick (moved verbatim from `controller.rs`).
+
+use super::*;
+
+impl Controller {
+    // ---- pads ----
+
+    pub(super) fn pad(&self, i: usize) -> CtlResult<&Pad> {
+        self.groups[self.active].pads.get(i).ok_or(CtlError::InvalidIndex)
+    }
+
+    pub fn pad_state(&self, i: usize) -> CtlResult<PadState> {
+        Ok(self.state_of(self.pad(i)?))
+    }
+
+    pub(super) fn state_of(&self, pad: &Pad) -> PadState {
+        let Some(path) = &pad.path else { return PadState::Empty };
+        match self.tracks.get(path).map(|t| t.phase) {
+            None | Some(Phase::Stopped) => PadState::Stopped,
+            Some(Phase::Starting { .. }) => PadState::Starting,
+            Some(Phase::Playing { .. }) => PadState::Playing,
+            Some(Phase::Paused) => PadState::Paused,
+        }
+    }
+
+    /// Trigger: starts a stopped or paused path, pauses a playing one, ignores a starting one.
+    pub fn play_pad(&mut self, i: usize) -> CtlResult {
+        let pad = self.pad(i)?.clone();
+        let now = self.clock.now();
+        if self.switch_guard_until.is_some_and(|t| now < t) {
+            return Ok(());
+        }
+        let Some(path) = pad.path.clone() else { return Ok(()) };
+        if !Path::new(&path).exists() {
+            tracing::warn!(%path, "pad file is missing; clearing the pad's path");
+            self.groups[self.active].pads[i].path = None;
+            self.save_pad(self.active, i);
+            self.dirty = true;
+            return Ok(());
+        }
+        let t = self.tracks.entry(path.clone()).or_default();
+        match t.phase {
+            Phase::Starting { .. } => return Ok(()),
+            Phase::Playing { voice } => {
+                // Pause: the cursor is corrected by the `VoiceFinished` this stop produces.
+                self.engine.stop_path(&path);
+                if let Some(v) = self.engine.snapshot().voices.iter().find(|v| v.voice == voice) {
+                    t.position = v.position_s;
+                }
+                t.phase = Phase::Paused;
+            }
+            Phase::Stopped | Phase::Paused => {
+                let voice = self.engine.play(PlayRequest {
+                    path,
+                    device_name: pad.device_name.clone(),
+                    volume: gain(pad.volume),
+                    looping: pad.is_looping,
+                    output_channels: pad.output_channels.clone(),
+                    filter_type: pad.filter_type,
+                    filter_hz: pad.filter_frequency as f32,
+                    start_seconds: t.position,
+                });
+                t.outstanding += 1;
+                t.background = pad.is_background;
+                t.phase = Phase::Starting { voice, since: now };
+            }
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Stops every voice of the pad's path and forgets its stored cursor.
+    pub fn stop_pad(&mut self, i: usize) -> CtlResult {
+        let Some(path) = self.pad(i)?.path.clone() else { return Ok(()) };
+        self.engine.stop_path(&path);
+        if let Some(t) = self.tracks.get_mut(&path) {
+            t.phase = Phase::Stopped;
+            t.position = 0.0;
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn stop_all(&mut self) {
+        self.engine.stop_all();
+        for t in self.tracks.values_mut() {
+            t.phase = Phase::Stopped;
+            t.position = 0.0;
+        }
+        self.dirty = true;
+    }
+
+    /// `fraction` of the duration, clamped to 0..=1.
+    pub fn seek_pad(&mut self, i: usize, fraction: f64) -> CtlResult {
+        let fraction = finite(fraction)?.clamp(0.0, 1.0);
+        let Some(path) = self.pad(i)?.path.clone() else { return Ok(()) };
+        let duration = self.tracks.get(&path).map_or(0.0, |t| t.duration);
+        self.seek_to(&path, fraction * duration);
+        Ok(())
+    }
+
+    /// Moves the cursor by `seconds` (the UI's ±5 s), clamped to the file.
+    pub fn skip_pad(&mut self, i: usize, seconds: f64) -> CtlResult {
+        let seconds = finite(seconds)?;
+        let Some(path) = self.pad(i)?.path.clone() else { return Ok(()) };
+        let (position, duration) = self.tracks.get(&path).map_or((0.0, 0.0), |t| (t.position, t.duration));
+        self.seek_to(&path, (position + seconds).min(duration).max(0.0));
+        Ok(())
+    }
+
+    pub fn restart_pad(&mut self, i: usize) -> CtlResult {
+        let Some(path) = self.pad(i)?.path.clone() else { return Ok(()) };
+        self.seek_to(&path, 0.0);
+        Ok(())
+    }
+
+    /// A playing path seeks its voice; a stopped or paused one stores the cursor for its next play.
+    pub(super) fn seek_to(&mut self, path: &str, seconds: f64) {
+        let t = self.tracks.entry(path.to_string()).or_default();
+        match t.phase {
+            Phase::Starting { .. } => return,
+            Phase::Playing { .. } => self.engine.seek_path(path, seconds),
+            Phase::Stopped | Phase::Paused => {}
+        }
+        t.position = seconds;
+        self.dirty = true;
+    }
+
+    /// Stops all audio and shows bank `i`; plays are ignored for the next 100 ms.
+    pub fn switch_tab(&mut self, i: usize) -> CtlResult {
+        if i >= self.groups.len() {
+            return Err(CtlError::InvalidIndex);
+        }
+        self.stop_all();
+        self.active = i;
+        self.switch_guard_until = Some(self.clock.now() + SWITCH_GUARD);
+        Ok(())
+    }
+
+    // ---- volumes ----
+
+    /// `v` is a fader position (clamped to 0..=1); applied live and saved (throttled).
+    pub fn update_pad_volume(&mut self, i: usize, v: f64) -> CtlResult {
+        let v = finite(v)?.clamp(0.0, 1.0);
+        let pad = self.groups[self.active].pads.get_mut(i).ok_or(CtlError::InvalidIndex)?;
+        pad.volume = v;
+        if let Some(path) = &pad.path {
+            self.engine.set_volume(path, gain(v));
+        }
+        self.save_volume(self.active, i);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Not persisted (resets to 1.0 at startup, as before).
+    pub fn update_master_volume(&mut self, v: f64) -> CtlResult {
+        let v = finite(v)?.clamp(0.0, 1.0);
+        self.master_volume = v;
+        self.engine.set_master_volume(gain(v));
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn save_volume(&mut self, bank: usize, i: usize) {
+        let now = self.clock.now();
+        let s = self.volume_saves.entry((bank, i)).or_default();
+        if since(now, s.last) >= VOLUME_SAVE_EVERY {
+            s.last = Some(now);
+            s.pending = false;
+            self.save_pad(bank, i);
+        } else {
+            s.pending = true;
+        }
+    }
+
+    pub(super) fn flush_volume_saves(&mut self, now: Instant) {
+        let due: Vec<(usize, usize)> = self
+            .volume_saves
+            .iter()
+            .filter(|(_, s)| s.pending && since(now, s.last) >= VOLUME_SAVE_EVERY)
+            .map(|(k, _)| *k)
+            .collect();
+        for (bank, i) in due {
+            self.volume_saves.insert((bank, i), VolumeSave { last: Some(now), pending: false });
+            self.save_pad(bank, i);
+        }
+    }
+
+    /// A failed write is logged and shown, never silently lost.
+    pub(super) fn save_pad(&self, bank: usize, i: usize) {
+        let Some(g) = self.groups.get(bank) else { return };
+        let Some(pad) = g.pads.get(i) else { return };
+        if let Err(e) = self.storage.save_pad(&g.id, i, pad) {
+            tracing::error!(error = %e, "saving a pad failed");
+            self.emitter.notice(&format!("Could not save: {e}"));
+        }
+    }
+
+    // ---- engine events and the tick ----
+
+    pub fn handle_engine_event(&mut self, e: EngineEvent) {
+        match e {
+            EngineEvent::VoiceStarted { voice, path, duration_s } => {
+                self.engine_error = None;
+                let t = self.tracks.entry(path).or_default();
+                t.outstanding = t.outstanding.saturating_sub(1);
+                // A start we already gave up on (expired or stopped) is ignored: its stop is queued.
+                if matches!(t.phase, Phase::Starting { voice: v, .. } if v == voice) {
+                    t.phase = Phase::Playing { voice };
+                    t.duration = duration_s;
+                }
+            }
+            EngineEvent::VoiceFinished { voice, path, position_s, ended } => {
+                let Some(t) = self.tracks.get_mut(&path) else { return };
+                match t.phase {
+                    Phase::Paused => t.position = position_s,
+                    Phase::Playing { voice: v } if v == voice => {
+                        t.phase = Phase::Stopped;
+                        t.position = 0.0;
+                        if !ended {
+                            tracing::warn!(%path, "voice stopped by the engine");
+                        }
+                    }
+                    _ => return,
+                }
+            }
+            EngineEvent::PlayFailed { path, reason } => {
+                let t = self.tracks.entry(path.clone()).or_default();
+                t.outstanding = t.outstanding.saturating_sub(1);
+                if matches!(t.phase, Phase::Starting { .. }) && t.outstanding == 0 {
+                    t.phase = Phase::Stopped;
+                }
+                if reason != STOPPED_BEFORE_START {
+                    tracing::warn!(%path, %reason, "play failed");
+                    self.emitter.notice(&format!("Could not play {}: {reason}", file_name(&path)));
+                }
+            }
+            EngineEvent::DevicesChanged => {} // `tick` compares the device list
+            EngineEvent::EngineError(message) => {
+                self.emitter.notice(&message);
+                self.engine_error = Some(message);
+            }
+            EngineEvent::Wedged => {
+                let message = "Audio device stopped responding".to_string();
+                self.emitter.notice(&message);
+                self.engine_error = Some(message);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Drains engine events, expires stale starts, saves throttled volumes, refreshes positions
+    /// from the engine and emits `state`/`transport` per the coalescing policy.
+    pub fn tick(&mut self) {
+        while let Ok(e) = self.events.try_recv() {
+            self.handle_engine_event(e);
+        }
+        let now = self.clock.now();
+        self.expire_starts(now);
+        self.flush_volume_saves(now);
+        self.refresh_from_engine();
+        self.flush(now);
+    }
+
+    pub(super) fn expire_starts(&mut self, now: Instant) {
+        let mut expired = false;
+        for (path, t) in &mut self.tracks {
+            if let Phase::Starting { since, .. } = t.phase {
+                if now.saturating_duration_since(since) >= STARTING_EXPIRY {
+                    tracing::warn!(%path, "no voice confirmation within 2 s; cancelling the start");
+                    self.engine.stop_path(path); // a later trigger cannot stack a second voice
+                    t.phase = Phase::Stopped;
+                    expired = true;
+                }
+            }
+        }
+        if expired {
+            self.emitter.notice(SLOW_DEVICE);
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn refresh_from_engine(&mut self) {
+        let snap = self.engine.snapshot();
+        if snap.engine_dead && !self.engine_dead {
+            self.engine_dead = true;
+            for t in self.tracks.values_mut() {
+                if matches!(t.phase, Phase::Starting { .. } | Phase::Playing { .. }) {
+                    t.phase = Phase::Stopped;
+                }
+            }
+            self.dirty = true;
+        }
+        for v in &snap.voices {
+            if let Some(t) = self.tracks.get_mut(&v.path) {
+                if t.phase == (Phase::Playing { voice: v.voice }) {
+                    t.position = v.position_s;
+                    t.duration = v.duration_s;
+                }
+            }
+        }
+        self.voices = snap.voices;
+        let devices = self.engine.devices();
+        if devices != self.devices {
+            self.devices = devices;
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn flush(&mut self, now: Instant) {
+        if self.dirty && since(now, self.last_state) >= STATE_EVERY {
+            self.dirty = false;
+            self.last_state = Some(now);
+            self.emitter.state(&self.state_snapshot());
+        }
+        let active = !self.voices.is_empty()
+            || self.tracks.values().any(|t| matches!(t.phase, Phase::Starting { .. } | Phase::Playing { .. }));
+        if (active && since(now, self.last_transport) >= TRANSPORT_EVERY) || (!active && self.was_active) {
+            self.last_transport = Some(now);
+            self.emitter.transport(&self.transport_snapshot());
+        }
+        self.was_active = active;
+    }
+}
