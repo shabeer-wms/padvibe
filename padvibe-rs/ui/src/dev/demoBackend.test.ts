@@ -52,3 +52,73 @@ describe('demo backend pads', () => {
     expect(s.banks[0].pads[0]).toMatchObject({ faderId: 'f2', volume: s.faders.find((f) => f.id === 'f2')!.volume });
   });
 });
+
+type Hook = { midiCc(cc: number, value: number): void; midiSweep(cc: number, from: number, to: number, ms: number): Promise<void> };
+const hook = () => (window as unknown as { __padvibeDemo: Hook }).__padvibeDemo;
+const snapshot = () => invoke<StateSnapshot>('get_state');
+const allPads = (s: StateSnapshot) => s.banks.flatMap((b) => b.pads);
+
+describe('demo backend faders', () => {
+  it('moving_a_fader_overwrites_the_volume_of_every_linked_pad_in_every_bank', async () => {
+    await invoke('update_fader_volume', { idx: 0, volume: 0.37 });
+    const s = await snapshot();
+    expect(s.faders[0].volume).toBe(0.37);
+    const linked = allPads(s).filter((p) => p.faderId === s.faders[0].id);
+    expect(linked.length).toBeGreaterThan(3);
+    expect(linked.every((p) => p.volume === 0.37)).toBe(true);
+    expect(allPads(s).filter((p) => p.faderId === s.faders[1].id).every((p) => p.volume !== 0.37)).toBe(true);
+  });
+
+  it('fader_volume_is_clamped_to_a_position', async () => {
+    await invoke('update_fader_volume', { idx: 0, volume: 3 });
+    expect((await snapshot()).faders[0].volume).toBe(1);
+  });
+
+  it('state_events_for_continuous_changes_are_coalesced_to_about_30_hz', async () => {
+    const seen: number[] = [];
+    await listen<StateSnapshot>('state', (e) => seen.push(e.payload.faders[0].volume));
+    vi.advanceTimersByTime(100);
+    for (let k = 0; k < 20; k++) await invoke('update_fader_volume', { idx: 0, volume: k / 20 });
+    expect(seen.length).toBeLessThanOrEqual(1); // the first goes out at once, the rest wait
+    vi.advanceTimersByTime(40);
+    await vi.waitFor(() => expect(seen.length).toBe(2));
+    expect(seen.at(-1)).toBe(19 / 20); // the trailing event carries the newest value
+    vi.advanceTimersByTime(500);
+    expect(seen).toHaveLength(2);
+  });
+
+  it('midiCc_sets_the_mapped_fader_to_value_over_127_and_its_linked_pads', async () => {
+    hook().midiCc(8, 127);
+    let s = await snapshot();
+    expect(s.faders.find((f) => f.midiCc === 8)!.volume).toBe(1);
+    hook().midiCc(8, 64);
+    s = await snapshot();
+    const f = s.faders.find((x) => x.midiCc === 8)!;
+    expect(f.volume).toBeCloseTo(64 / 127, 10);
+    expect(allPads(s).filter((p) => p.faderId === f.id).every((p) => p.volume === f.volume)).toBe(true);
+    expect(s.faders.filter((x) => x !== f).every((x) => x.volume !== f.volume)).toBe(true);
+  });
+
+  it('midiCc_for_an_unmapped_controller_changes_nothing', async () => {
+    const before = JSON.stringify((await snapshot()).faders);
+    hook().midiCc(99, 10);
+    expect(JSON.stringify((await snapshot()).faders)).toBe(before);
+  });
+
+  it('midiSweep_feeds_7_bit_steps_at_about_100_hz_and_resolves_at_the_end', async () => {
+    const volumes: number[] = [];
+    await listen<StateSnapshot>('state', (e) => volumes.push(e.payload.faders.find((f) => f.midiCc === 9)!.volume));
+    let done = false;
+    const run = hook().midiSweep(9, 0, 127, 1000).then(() => (done = true));
+    vi.advanceTimersByTime(995);
+    expect(done).toBe(false);
+    vi.advanceTimersByTime(20);
+    await run;
+    expect(done).toBe(true);
+    expect((await snapshot()).faders.find((f) => f.midiCc === 9)!.volume).toBe(1);
+    expect(volumes.length).toBeGreaterThan(20); // about 30 per second, not one per CC step
+    expect(volumes.length).toBeLessThan(45);
+    expect(volumes.every((v, i) => i === 0 || v >= volumes[i - 1])).toBe(true);
+    expect(volumes.every((v) => Math.abs(v * 127 - Math.round(v * 127)) < 1e-9)).toBe(true);
+  });
+});

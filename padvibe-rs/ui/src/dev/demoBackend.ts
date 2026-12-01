@@ -1,5 +1,15 @@
 // A fake engine for running the UI in a plain browser (no Tauri): it answers the same
 // commands and emits the same events as the Rust core, so no component knows it is a demo.
+//
+// Faders behave like the core's: every volume is a fader position 0..1 (audio gain would be
+// position^3), moving a fader overwrites its linked pads' volumes in every bank, and `state`
+// for continuous changes (fader/master/pad volume) is emitted at most ~30 times a second.
+//
+// Console hooks (the page is a plain browser, there is no MIDI hardware):
+//   __padvibeDemo.midiCc(7, 100)              set the fader mapped to CC 7 to 100/127, like a controller
+//   __padvibeDemo.midiSweep(7, 0, 127, 2000)  sweep it in 7-bit steps at ~100 Hz over 2 s (returns a
+//                                             promise); watch the on-screen fader follow smoothly
+//   __padvibeDemo.setState({ ... })           replace parts of the snapshot (used by the e2e specs)
 import { emit } from '@tauri-apps/api/event';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { formatRemaining } from '../lib/format';
@@ -75,6 +85,38 @@ play(banks[0].pads[1], 0.46 * dur('1:30'));
 play(banks[0].pads[16], 0.3 * dur('4:00'));
 
 const pushState = () => emit('state', structuredClone(snap));
+
+// The core marks the state dirty on continuous changes and emits at most 30 snapshots a second:
+// the first goes out at once, the rest wait for the next slot and carry the newest values.
+const SLOT_MS = 1000 / 30;
+let lastPush = -Infinity;
+let pushTimer: ReturnType<typeof setTimeout> | undefined;
+function pushCoalesced() {
+  const wait = lastPush + SLOT_MS - performance.now();
+  if (wait <= 0) {
+    clearTimeout(pushTimer);
+    pushTimer = undefined;
+    lastPush = performance.now();
+    void pushState();
+  } else {
+    pushTimer ??= setTimeout(() => {
+      pushTimer = undefined;
+      lastPush = performance.now();
+      void pushState();
+    }, wait);
+  }
+}
+
+/** A fader move overwrites its linked pads' volumes, in every bank. */
+function setFaderVolume(f: { id: string; volume: number }, position: number) {
+  f.volume = Math.min(1, Math.max(0, position));
+  snap.banks.forEach((b) => b.pads.forEach((p) => p.faderId === f.id && (p.volume = f.volume)));
+}
+
+function midiCc(cc: number, value: number) {
+  snap.faders.filter((f) => f.midiCc === cc).forEach((f) => setFaderVolume(f, Math.round(value) / 127));
+  pushCoalesced();
+}
 
 function pushTransport() {
   const ps = cur();
@@ -221,7 +263,7 @@ const handlers: Record<string, (a: any) => unknown> = {
   open_timer_window: () => { window.open('?window=timer', 'padvibe-timer', 'popup,width=260,height=56'); },
   start_learn: ({ target }) => startLearn(target),
   cancel_learn: () => { clearTimeout(learnTimer); snap.learning = false; },
-  update_fader_volume: ({ idx, volume }) => { snap.faders[idx].volume = volume; },
+  update_fader_volume: ({ idx, volume }) => setFaderVolume(snap.faders[idx], volume),
   update_master_volume: ({ volume }) => { snap.masterVolume = volume; },
   add_fader: ({ name }) => {
     const id = `f${Date.now()}`;
@@ -238,10 +280,14 @@ const handlers: Record<string, (a: any) => unknown> = {
   },
 };
 // Commands that change the snapshot (not just transport) re-publish it afterwards.
+// Continuous volume changes are coalesced (see pushCoalesced).
+const continuous = new Set(['update_fader_volume', 'update_master_volume', 'update_pad_volume']);
 const quiet = new Set(['get_state', 'get_waveform', 'plugin:dialog|open', 'play_pad', 'stop_pad', 'stop_all', 'restart_pad', 'seek_pad', 'skip_pad']);
 
 export function startDemo() {
   if (urlSplash === '1') restartEngine();
+  lastPush = -Infinity;
+  pushTimer = undefined;
   // Test hook for the Playwright specs (e2e/): replaces parts of the snapshot (for instance the
   // banks and faders with a fixture of names in several scripts) and re-publishes it through the
   // normal state event. Only the demo defines it; inside Tauri this file is never loaded.
@@ -250,11 +296,29 @@ export function startDemo() {
       Object.assign(snap, structuredClone(partial));
       return pushState();
     },
+    midiCc,
+    /** Feeds only the 7-bit steps that change, ~100 per second at most, like a real controller. */
+    midiSweep(cc: number, from: number, to: number, ms: number) {
+      const steps = Math.max(1, Math.round(ms / 10));
+      let n = 0;
+      let last = Number.NaN;
+      return new Promise<void>((resolve) => {
+        const t = setInterval(() => {
+          const v = Math.round(from + ((to - from) * ++n) / steps);
+          if (v !== last) midiCc(cc, (last = v));
+          if (n >= steps) {
+            clearInterval(t);
+            resolve();
+          }
+        }, 10);
+      });
+    },
   };
   mockIPC(
     (cmd, args) => {
       const out = handlers[cmd]?.(args ?? {});
-      if (!quiet.has(cmd)) void pushState();
+      if (continuous.has(cmd)) pushCoalesced();
+      else if (!quiet.has(cmd)) void pushState();
       if (cmd !== 'get_state') void pushTransport();
       return out;
     },
