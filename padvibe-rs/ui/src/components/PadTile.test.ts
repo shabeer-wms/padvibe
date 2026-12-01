@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mockTauri } from '../test/mockTauri';
 import { emptyPad, pad, SCRIPT_NAMES } from '../test/fixtures';
 import type { PadView } from '../lib/types';
+import { get } from 'svelte/store';
+import { notices } from '../lib/stores';
 import PadTile from './PadTile.svelte';
 
 let comp: ReturnType<typeof mount> | undefined;
@@ -147,5 +149,50 @@ describe('PadTile', () => {
     flushSync();
     expect(q('input.rename')).toBeNull();
     expect(tauri.calls.length).toBe(before);
+  });
+
+  it('ime_enter_in_the_rename_input_does_not_commit', async () => {
+    const tauri = mockTauri({ get_waveform: [] });
+    comp = mount(PadTile, { target: document.body, props: { pad: pad(), index: 5 } });
+    flushSync();
+    q('[data-pad]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+    flushSync();
+    [...document.body.querySelectorAll<HTMLElement>('[role=menuitem]')].find((e) => e.textContent?.trim() === 'Rename')!.click();
+    flushSync();
+    const input = q<HTMLInputElement>('input.rename')!;
+    input.value = 'സ്വാ';
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }));
+    const legacy = new KeyboardEvent('keydown', { key: 'Process', bubbles: true });
+    Object.defineProperty(legacy, 'keyCode', { value: 229 });
+    input.dispatchEvent(legacy);
+    flushSync();
+    expect(q('input.rename')).not.toBeNull();
+    expect(tauri.calls.some((c) => c.cmd === 'rename_pad')).toBe(false);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await vi.waitFor(() => expect(tauri.lastArgs('rename_pad')).toEqual({ i: 5, name: 'സ്വാ' }));
+  });
+
+  it('a_failing_file_picker_shows_a_toast', async () => {
+    mockTauri({ 'plugin:dialog|open': () => { throw new Error('dialog unavailable'); } });
+    notices.set([]);
+    comp = mount(PadTile, { target: document.body, props: { pad: emptyPad(), index: 1 } });
+    flushSync();
+    q('.hit')!.click();
+    await vi.waitFor(() => expect(get(notices).map((n) => n.text)).toEqual(['dialog unavailable']));
+  });
+
+  it('only_keyboard_focus_keeps_the_extras_open', () => {
+    tile(pad({ state: 'playing' }));
+    const hit = q<HTMLElement>('.hit')!;
+    const fire = (visible: boolean) => {
+      const spy = vi.spyOn(hit, 'matches').mockImplementation((s: string) => s === ':focus-visible' && visible);
+      hit.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      spy.mockRestore();
+      flushSync();
+    };
+    fire(false); // mouse-clicked
+    expect(q('.extras')).toBeNull();
+    fire(true); // tabbed to
+    expect(q('.extras')).not.toBeNull();
   });
 });

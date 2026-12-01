@@ -10,14 +10,17 @@
   const faders = $derived($appState?.faders ?? []);
   const bank = $derived($appState?.banks[$appState.activeBank]);
 
-  // The engine reports only the master bus. A fader's meter follows the master level while
-  // one of its pads is playing, scaled by the fader, as an approximation until the core
-  // reports per-fader levels.
+  // The engine reports only the master bus, which is already post-fader. A fader's meter
+  // follows it while one of its pads is playing (the fader's gain is not applied again),
+  // as an approximation until the core reports per-fader levels. `transport.pads` is only
+  // index-aligned with the bank when the lengths agree (as in PadGrid).
   const live = $derived(
     new Set(
-      bank?.pads.flatMap((p, i) =>
-        p.faderId && $transport?.pads[i]?.state === 'playing' ? [p.faderId] : [],
-      ),
+      $transport?.pads.length === bank?.pads.length
+        ? bank?.pads.flatMap((p, i) =>
+            p.faderId && $transport?.pads[i]?.state === 'playing' ? [p.faderId] : [],
+          )
+        : [],
     ),
   );
 
@@ -44,7 +47,7 @@
         name={f.name}
         volume={f.volume}
         cc={f.midiCc != null ? `CC${f.midiCc} · Ch1` : ''}
-        meters={[{ channel: 'max', scale: live.has(f.id) ? f.volume : 0 }]}
+        meters={[{ channel: 'max', scale: live.has(f.id) ? 1 : 0 }]}
         onvolume={(v) => act(updateFaderVolume(i, v))}
         onname={() => openFader(i)}
       />
@@ -142,10 +145,14 @@
       bottom: 0;
       z-index: 20;
       transform: translateX(100%);
-      transition: transform 0.18s ease;
+      /* closed: out of the tab order and the accessibility tree once the slide ends */
+      visibility: hidden;
+      transition: transform 0.18s ease, visibility 0s 0.18s;
     }
     aside.open {
       transform: none;
+      visibility: visible;
+      transition: transform 0.18s ease;
     }
   }
 </style>

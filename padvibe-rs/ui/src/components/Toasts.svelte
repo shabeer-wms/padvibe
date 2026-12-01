@@ -40,6 +40,6 @@
     line-height: 1.4;
     text-align: start;
     cursor: pointer;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
   }
 </style>

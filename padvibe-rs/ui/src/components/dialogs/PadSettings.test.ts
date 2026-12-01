@@ -203,7 +203,7 @@ describe('PadSettings', () => {
 
     set();
     press({ key: 'W', code: 'KeyW', shiftKey: true });
-    await vi.waitFor(() => expect(t.lastArgs('set_pad_shortcut')).toEqual({ i: 0, key: 'w' }));
+    await vi.waitFor(() => expect(t.lastArgs('set_pad_shortcut')).toEqual({ i: 0, key: 'W' }));
     expect(byText('button', 'Set key', top())).toBeTruthy();
 
     state.set(snap({ keyboardShortcut: 'w' }));
@@ -230,7 +230,7 @@ describe('PadSettings', () => {
     click(byText('button', 'Set key', top()));
     press({ key: 'r', code: 'KeyR' });
     await vi.waitFor(() => expect(q('[role=alert]')?.textContent).toContain('Key R is already used by Rain'));
-    expect(t.lastArgs('set_pad_shortcut')).toEqual({ i: 0, key: 'r' });
+    expect(t.lastArgs('set_pad_shortcut')).toEqual({ i: 0, key: 'R' });
     expect(q('[role=dialog]')).not.toBeNull();
     expect(qa('.toast')).toHaveLength(0); // inline, not a toast
     click(byText('button', 'Set key', top())); // a new attempt clears the message

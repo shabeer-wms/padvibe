@@ -24,8 +24,15 @@
     const outside = (e: PointerEvent) => {
       if (el.contains(e.target as Node)) return;
       onclose();
-      // The click that follows must not reach whatever is underneath (e.g. play a pad).
-      window.addEventListener('click', (c) => c.stopPropagation(), { capture: true, once: true });
+      // A primary press is followed by a click that must not reach whatever is underneath
+      // (e.g. play a pad). Right-click, Ctrl-click (macOS) and touch scrolls never click, so
+      // those must not arm it, and anything else that happens first disarms it.
+      if (e.button !== 0 || e.ctrlKey || e.isPrimary === false) return;
+      const armed = new AbortController();
+      const opts = { capture: true, once: true, signal: armed.signal };
+      window.addEventListener('click', (c) => c.stopPropagation(), opts);
+      for (const t of ['pointerdown', 'pointercancel', 'contextmenu'])
+        window.addEventListener(t, () => armed.abort(), opts);
     };
     window.addEventListener('pointerdown', outside, true);
     window.addEventListener('blur', onclose);
@@ -85,7 +92,7 @@
     background: var(--surface);
     border: 1px solid var(--line2);
     border-radius: var(--r-btn);
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
   }
   button {
     height: 30px;

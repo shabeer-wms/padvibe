@@ -10,6 +10,8 @@
   import { act } from '../lib/act';
   import { confirm, openPadSettings, pickAudioFile } from '../lib/dialogs';
   import { formatTime } from '../lib/format';
+  import { isComposing } from '../lib/keyboard';
+  import { pushNotice } from '../lib/stores';
   import { padHue } from '../lib/theme';
   import type { PadView } from '../lib/types';
   import ContextMenu from './ContextMenu.svelte';
@@ -69,8 +71,12 @@
   });
 
   async function assign() {
-    const path = await pickAudioFile();
-    if (path) act(assignFile(index, path));
+    try {
+      const path = await pickAudioFile();
+      if (path) act(assignFile(index, path));
+    } catch (e) {
+      pushNotice(String((e as Error)?.message ?? e));
+    }
   }
 
   function commitRename(value: string) {
@@ -99,7 +105,7 @@
   bind:clientWidth={width}
   onmouseenter={() => (hover = true)}
   onmouseleave={() => (hover = false)}
-  onfocusin={() => (focused = true)}
+  onfocusin={(e) => (focused = (e.target as Element).matches(':focus-visible'))}
   onfocusout={(e) => {
     if (!e.currentTarget.contains(e.relatedTarget as Node | null)) focused = false;
   }}
@@ -109,7 +115,7 @@
   }}
   role="presentation"
 >
-  {#if !empty}<WaveformCanvas {peaks} {progress} />{/if}
+  {#if !empty}<WaveformCanvas {peaks} {progress} tone="{pad.state}/{pad.color ?? index}" />{/if}
 
   <button
     class="hit"
@@ -128,6 +134,7 @@
           value={pad.name}
           onkeydown={(e) => {
             e.stopPropagation();
+            if (isComposing(e)) return; // the Enter that confirms an IME candidate is not a commit
             if (e.key === 'Enter') commitRename(e.currentTarget.value);
             else if (e.key === 'Escape') renaming = false;
           }}

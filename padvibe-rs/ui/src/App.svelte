@@ -8,14 +8,18 @@
   import { playPad, stopAll, stopPad } from './lib/api';
   import { act } from './lib/act';
   import { dialog, dialogHost } from './lib/dialogs';
-  import { handleKey } from './lib/keyboard';
+  import { handleKey, isTypingTarget } from './lib/keyboard';
   import { state as appState } from './lib/stores';
 
   let mixerOpen = $state(false);
 
   function onkeydown(e: KeyboardEvent) {
     const t = e.target as HTMLElement | null;
-    const editing = !!t?.closest?.('input, textarea, select, [contenteditable]') || (dialogHost.mounted && $dialog !== null);
+    const editing = isTypingTarget(t) || (dialogHost.mounted && $dialog !== null);
+    if (e.key === 'Escape' && mixerOpen && !editing) {
+      mixerOpen = false; // the drawer only exists below 900 px; above it the flag is inert
+      return;
+    }
     const pads = $appState?.banks[$appState.activeBank]?.pads ?? [];
     const a = handleKey(e, { editing, pads });
     if (!a) return;
@@ -28,7 +32,7 @@
 <svelte:window {onkeydown} />
 
 <div class="app">
-  <TopBar ontogglemixer={() => (mixerOpen = !mixerOpen)} />
+  <TopBar {mixerOpen} ontogglemixer={() => (mixerOpen = !mixerOpen)} />
   <div class="body">
     <main><PadGrid /></main>
     {#if mixerOpen}<button class="backdrop" aria-label="Close mixer" onclick={() => (mixerOpen = false)}></button>{/if}

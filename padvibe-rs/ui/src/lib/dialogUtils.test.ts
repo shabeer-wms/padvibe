@@ -33,9 +33,11 @@ describe('dialogUtils', () => {
     expect(shortcutFromEvent(key({ key: 'w', code: 'KeyW', ctrlKey: true }))).toEqual({ type: 'ignore' });
     expect(shortcutFromEvent(key({ key: 'Escape', code: 'Escape' }))).toEqual({ type: 'cancel' });
     expect(shortcutFromEvent(key({ key: 'Tab', code: 'Tab' }))).toEqual({ type: 'cancel' });
-    expect(shortcutFromEvent(key({ key: 'W', code: 'KeyW', shiftKey: true }))).toEqual({ type: 'key', key: 'w' });
+    expect(shortcutFromEvent(key({ key: 'W', code: 'KeyW', shiftKey: true }))).toEqual({ type: 'key', key: 'W' });
     expect(shortcutFromEvent(key({ key: '!', code: 'Digit1', shiftKey: true }))).toEqual({ type: 'key', key: '1' });
-    expect(shortcutFromEvent(key({ key: 'F5', code: 'F5' }))).toEqual({ type: 'key', key: 'f5' });
+    expect(shortcutFromEvent(key({ key: 'a', code: 'KeyQ' }))).toEqual({ type: 'key', key: 'A' }); // AZERTY label
+    expect(shortcutFromEvent(key({ key: 'ф', code: 'KeyA' }))).toEqual({ type: 'key', key: 'Ф' });
+    expect(shortcutFromEvent(key({ key: 'F5', code: 'F5' }))).toEqual({ type: 'key', key: 'F5' });
     expect(shortcutFromEvent(key({ key: ' ', code: 'Space' }))).toEqual({
       type: 'error',
       message: 'Space is reserved for Stop all',

@@ -5,7 +5,7 @@
   import { engineStatus, state as appState } from '../lib/stores';
   import BankTabs from './BankTabs.svelte';
 
-  let { ontogglemixer }: { ontogglemixer: () => void } = $props();
+  let { ontogglemixer, mixerOpen = false }: { ontogglemixer: () => void; mixerOpen?: boolean } = $props();
 
   const engine = $derived($engineStatus);
   const ui = $derived(
@@ -49,7 +49,7 @@
   <button class="chip icon" aria-label="Settings" onclick={() => openSettings('general')}>
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="17" r="2" /></svg>
   </button>
-  <button class="chip icon drawer-toggle" aria-label="Toggle mixer" onclick={ontogglemixer}>
+  <button class="chip icon drawer-toggle" aria-label="Toggle mixer" aria-expanded={mixerOpen} onclick={ontogglemixer}>
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M6 4v16M12 4v16M18 4v16" /><circle cx="6" cy="14" r="2" fill="var(--surface)" /><circle cx="12" cy="8" r="2" fill="var(--surface)" /><circle cx="18" cy="12" r="2" fill="var(--surface)" /></svg>
   </button>
 </header>

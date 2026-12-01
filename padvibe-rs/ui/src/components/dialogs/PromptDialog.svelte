@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isComposing } from '../../lib/keyboard';
   import { onMount } from 'svelte';
   import type { DialogRequest } from '../../lib/dialogs';
   import Modal from './Modal.svelte';
@@ -32,7 +33,7 @@
       aria-label={req.title}
       onkeydown={(e) => {
         // Enter that commits an IME candidate (Malayalam, Hindi, ...) is not a submit.
-        if (e.key === 'Enter' && !e.isComposing) {
+        if (e.key === 'Enter' && !isComposing(e)) {
           e.preventDefault();
           submit();
         }

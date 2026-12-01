@@ -1,8 +1,11 @@
 <script lang="ts">
   import { cssVar, fitCanvas, themeEpoch } from '../lib/canvas';
 
-  /** Bars every 4 px from the left; colors come from --wave-rest / --wave-played on an ancestor. */
-  let { peaks, progress }: { peaks: number[] | null; progress: number } = $props();
+  /**
+   * Bars every 4 px from the left; colors come from --wave-rest / --wave-played on an ancestor.
+   * Those are read at draw time, so `tone` must change whenever they would (pad state, hue).
+   */
+  let { peaks, progress, tone = '' }: { peaks: number[] | null; progress: number; tone?: string } = $props();
 
   const STEP = 4;
   const CENTER = 76;
@@ -39,6 +42,7 @@
 
   $effect(() => {
     $themeEpoch;
+    tone;
     draw(bars, playedBars, peaks);
   });
 </script>

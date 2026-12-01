@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isComposing } from '../../lib/keyboard';
   import { deleteFader, renameFader, setFaderMidi } from '../../lib/api';
   import { act } from '../../lib/act';
   import { confirm, openPadSettings } from '../../lib/dialogs';
@@ -60,7 +61,7 @@
           aria-label="Fader name"
           value={f.name}
           onkeydown={(e) => {
-            if (e.key === 'Enter' && !e.isComposing) rename(e.currentTarget.value);
+            if (e.key === 'Enter' && !isComposing(e)) rename(e.currentTarget.value);
           }}
           onblur={(e) => rename(e.currentTarget.value)}
         />

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isComposing } from '../../lib/keyboard';
   import type { Snippet } from 'svelte';
   import { onMount } from 'svelte';
   import './dialog.css';
@@ -40,7 +41,7 @@
   function onkeydown(e: KeyboardEvent) {
     if (!isTop() || e.defaultPrevented) return;
     if (e.key === 'Escape') {
-      if (e.isComposing) return;
+      if (isComposing(e)) return;
       e.preventDefault();
       onclose();
     } else if (e.key === 'Tab') {
