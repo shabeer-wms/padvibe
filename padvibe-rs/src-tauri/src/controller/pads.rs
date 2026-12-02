@@ -13,7 +13,22 @@ const MIN_TRIM: f64 = 0.05;
 fn is_blank(p: &Pad) -> bool {
     p.path.is_none()
         && p.kind == PadKind::Sample
-        && p.name.strip_prefix("Pad ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && is_default_name(&p.name)
+}
+
+/// Still the generated `Pad <n>`: the user has not named it.
+pub(super) fn is_default_name(name: &str) -> bool {
+    name.strip_prefix("Pad ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The pad name for a file: its stem, without the `_<epoch_ms>` a library name collision adds.
+pub(super) fn name_from_file(path: &std::path::Path) -> Option<String> {
+    let stem = path.file_stem()?.to_string_lossy();
+    let stem = match stem.rsplit_once('_') {
+        Some((base, ms)) if ms.len() >= 13 && ms.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => &stem,
+    };
+    clean_name(stem.chars().take(MAX_NAME).collect()).ok()
 }
 
 /// Trimmed and capped at `MAX_NAME` characters; empty is an error.

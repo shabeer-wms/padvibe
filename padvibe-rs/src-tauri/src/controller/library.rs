@@ -45,7 +45,13 @@ impl Controller {
         }
         let path = path_string(&self.import(src));
         let mut old = None;
-        self.edit_pad(i, |p| old = p.path.replace(path.clone()))?;
+        let file_title = super::pads::name_from_file(Path::new(&path));
+        self.edit_pad(i, |p| {
+            old = p.path.replace(path.clone());
+            if let Some(title) = file_title.filter(|_| super::pads::is_default_name(&p.name)) {
+                p.name = title;
+            }
+        })?;
         if let Some(old) = old.filter(|o| *o != path) {
             self.release(&old);
         }

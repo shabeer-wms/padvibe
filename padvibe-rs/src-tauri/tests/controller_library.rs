@@ -319,13 +319,13 @@ fn remove_pad_shifts_later_pads_and_cleans_library() {
     r.play_until_playing(1);
     r.ctl.remove_pad(1).unwrap();
     assert_eq!(r.path(1), Some(s(&r.lib("b.wav"))));
-    assert_eq!(r.pad(1).name, "Pad 3");
+    assert_eq!(r.pad(1).name, "b");
     assert_eq!(r.pad(4).volume, 0.2);
     assert!(!r.lib("a.wav").exists());
     r.until("voice gone", |r| r.engine.snapshot().voices.is_empty());
     let saved = r.reopen().0;
     assert_eq!(saved[0].pads.len(), 19);
-    assert_eq!(saved[0].pads[1].name, "Pad 3");
+    assert_eq!(saved[0].pads[1].name, "b");
     assert_eq!(saved[0].pads[4].volume, 0.2);
     // The old throttle entry for index 5 must not write pad 5's slot with stale data later.
     r.ms(300);
@@ -809,4 +809,14 @@ fn an_outside_path_used_in_two_banks_is_copied_in_once() {
     r.ctl.switch_tab(1).unwrap();
     assert_eq!(r.path(0), Some(copy));
     assert_eq!(std::fs::read_dir(r.dir.path().join("lib")).unwrap().count(), 1);
+}
+
+#[test]
+fn a_pad_takes_its_file_name_until_it_is_renamed() {
+    let mut r = rig();
+    r.assign(0, "a.wav");
+    assert_eq!(r.pad(0).name, "a");
+    r.ctl.rename_pad(0, "Intro".into()).unwrap();
+    r.assign(0, "b.wav");
+    assert_eq!(r.pad(0).name, "Intro");
 }
