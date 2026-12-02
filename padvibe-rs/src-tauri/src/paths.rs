@@ -28,7 +28,19 @@ fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+/// When set (non-empty), ALL data (database, audio library, logs) lives in this directory.
+pub const DATA_DIR_ENV: &str = "PADVIBE_DATA_DIR";
+
+/// The data directory: `over` (the `PADVIBE_DATA_DIR` value) or the platform's app-support dir.
+pub fn resolve_data_dir(over: Option<PathBuf>) -> PathBuf {
+    over.unwrap_or_else(platform_dir)
+}
+
 pub fn app_support_dir() -> PathBuf {
+    resolve_data_dir(env_path(DATA_DIR_ENV))
+}
+
+fn platform_dir() -> PathBuf {
     if cfg!(target_os = "macos") {
         app_support_in(Platform::MacOs, &env_path("HOME").unwrap_or_default())
     } else if cfg!(target_os = "windows") {
@@ -45,7 +57,12 @@ pub fn db_path() -> PathBuf {
 }
 
 pub fn library_dir() -> PathBuf {
-    app_support_dir().join("pads_audio")
+    library_dir_in(&app_support_dir())
+}
+
+/// The audio library inside the data directory `base`.
+pub fn library_dir_in(base: &Path) -> PathBuf {
+    base.join("pads_audio")
 }
 
 pub fn logs_dir() -> PathBuf {
@@ -69,7 +86,7 @@ mod tests {
     fn macos_real_dir_is_under_home() {
         let home = std::env::var("HOME").unwrap();
         assert_eq!(
-            app_support_dir(),
+            platform_dir(),
             PathBuf::from(home).join("Library/Application Support/com.pro26.pads")
         );
     }
@@ -86,6 +103,12 @@ mod tests {
             app_support_in(Platform::Linux, Path::new("/home/me/.local/share")),
             PathBuf::from("/home/me/.local/share/com.pro26.pads")
         );
+    }
+
+    #[test]
+    fn data_dir_override() {
+        assert_eq!(resolve_data_dir(Some(PathBuf::from("/tmp/pv"))), PathBuf::from("/tmp/pv"));
+        assert_eq!(resolve_data_dir(None), platform_dir());
     }
 
     #[test]

@@ -230,7 +230,7 @@ impl Controller {
     }
 
     /// Plays the engine will never answer (it died or failed) must not keep a later start waiting.
-    fn forget_outstanding(&mut self) {
+    pub(super) fn forget_outstanding(&mut self) {
         for t in self.tracks.values_mut() {
             t.outstanding = 0;
         }
@@ -258,6 +258,7 @@ impl Controller {
     pub fn handle_engine_event(&mut self, e: EngineEvent) {
         match e {
             EngineEvent::VoiceStarted { voice, path, duration_s } => {
+                tracing::info!(voice, %path, duration_s, "VoiceStarted");
                 self.engine_error = None;
                 let t = self.tracks.entry(path).or_default();
                 t.outstanding = t.outstanding.saturating_sub(1);
@@ -268,6 +269,7 @@ impl Controller {
                 }
             }
             EngineEvent::VoiceFinished { voice, path, position_s, ended } => {
+                tracing::info!(voice, %path, position_s, ended, "VoiceFinished");
                 let Some(t) = self.tracks.get_mut(&path) else { return };
                 match t.phase {
                     // Ended just as it was paused: it is over, not paused at its end.
@@ -369,6 +371,7 @@ impl Controller {
             }
         }
         self.voices = snap.voices;
+        self.levels = snap.levels.into();
         let devices = self.engine.devices();
         if devices != self.devices {
             self.devices = devices;

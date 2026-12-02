@@ -17,6 +17,11 @@ impl Controller {
         }
     }
 
+    /// Lists the output devices again; `tick` picks up a changed list.
+    pub fn refresh_audio_devices(&mut self) {
+        self.engine.refresh_devices();
+    }
+
     /// The device for pads that follow the default (None: the system default). Applied by
     /// `tick` once no other choice came for 400 ms. Choosing the current device does nothing
     /// (and cancels a pending change).

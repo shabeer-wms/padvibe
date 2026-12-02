@@ -12,6 +12,11 @@ fn path_string(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// mp3, wav, ogg or flac by extension (any case).
+pub fn is_supported_audio(p: &Path) -> bool {
+    p.extension().is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str()))
+}
+
 impl Controller {
     /// The app's audio library; the loaded bank is sanitized against it at once.
     pub fn set_library(&mut self, library: Library) {
@@ -30,8 +35,7 @@ impl Controller {
     pub fn assign_file(&mut self, i: usize, src: &Path) -> CtlResult {
         self.pad(i)?;
         let name = file_name(&path_string(src));
-        let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase());
-        if !ext.is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.as_str())) {
+        if !is_supported_audio(src) {
             return Err(CtlError::UnsupportedFile(name));
         }
         if !src.is_file() {
