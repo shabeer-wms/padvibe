@@ -1,0 +1,36 @@
+name: padvibe-rs Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/rust-rewrite]
+    paths: ['padvibe-rs/**', '.github/workflows/padvibe-rs-windows.yml']
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: padvibe-rs/ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: padvibe-rs/src-tauri
+      - name: Install UI dependencies
+        working-directory: padvibe-rs/ui
+        run: npm ci
+      # Builds the UI (beforeBuildCommand), the release binary and the NSIS + MSI installers.
+      - name: Build installers
+        working-directory: padvibe-rs
+        run: ./ui/node_modules/.bin/tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PadVibe-windows-x64
+          path: |
+            padvibe-rs/src-tauri/target/release/bundle/nsis/*.exe
+            padvibe-rs/src-tauri/target/release/bundle/msi/*.msi
+            padvibe-rs/src-tauri/target/release/padvibe.exe
