@@ -26,12 +26,51 @@ CREATE TABLE pads (
     output_channels TEXT,
     filter_type TEXT DEFAULT 'none',
     filter_frequency REAL DEFAULT 20000.0,
+    play_mode TEXT NOT NULL DEFAULT 'toggle',
+    fade_in_ms INTEGER NOT NULL DEFAULT 0,
+    fade_out_ms INTEGER NOT NULL DEFAULT 0,
+    choke_group INTEGER,
+    kind TEXT NOT NULL DEFAULT 'sample',
+    trim_start REAL NOT NULL DEFAULT 0,
+    trim_end REAL,
+    follow_next INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (group_id) REFERENCES pad_groups (id) ON DELETE CASCADE
 );
 CREATE UNIQUE INDEX pads_group_idx ON pads (group_id, idx);
 CREATE TABLE faders (id TEXT PRIMARY KEY, name TEXT NOT NULL, volume REAL DEFAULT 1.0, midi_cc INTEGER);
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
 ";
+
+/// (name, definition) of the pad-feature columns.
+const FEATURE_COLUMNS: [(&str, &str); 8] = [
+    ("play_mode", "TEXT NOT NULL DEFAULT 'toggle'"),
+    ("fade_in_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("fade_out_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("choke_group", "INTEGER"),
+    ("kind", "TEXT NOT NULL DEFAULT 'sample'"),
+    ("trim_start", "REAL NOT NULL DEFAULT 0"),
+    ("trim_end", "REAL"),
+    ("follow_next", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+fn add_feature_columns(tx: &Transaction) -> rusqlite::Result<()> {
+    let have: Vec<String> =
+        tx.prepare("PRAGMA table_info(pads)")?.query_map([], |r| r.get(1))?.collect::<rusqlite::Result<_>>()?;
+    for (name, def) in FEATURE_COLUMNS {
+        if !have.iter().any(|c| c == name) {
+            tx.execute_batch(&format!("ALTER TABLE pads ADD COLUMN {name} {def}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// A v2 database written before the pad-feature columns existed (early dev builds), upgraded in
+/// place; `user_version` stays 2. A no-op when all columns are present.
+pub(super) fn ensure_feature_columns(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    add_feature_columns(&tx)?;
+    tx.commit()
+}
 
 pub(super) fn has_v1_tables(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pad_groups')", [], |r| r.get(0))
@@ -67,6 +106,7 @@ pub(super) fn v1_to_v2(conn: &mut Connection) -> rusqlite::Result<usize> {
          UPDATE pads SET volume = gain_to_position(volume);
          UPDATE faders SET volume = gain_to_position(volume);",
     )?;
+    add_feature_columns(&tx)?;
     let reset = tx.execute("UPDATE pads SET device_id = NULL, output_channels = NULL WHERE device_id IS NOT NULL", [])?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;

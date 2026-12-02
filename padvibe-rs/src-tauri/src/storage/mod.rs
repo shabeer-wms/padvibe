@@ -1,7 +1,7 @@
 pub mod library;
 mod migrate;
 
-use crate::model::{Fader, FilterType, Pad, PadGroup, Settings, ThemeMode};
+use crate::model::{Fader, MAX_FADE_MS, FilterType, Pad, PadGroup, PadKind, PlayMode, Settings, ThemeMode};
 use rusqlite::types::FromSql;
 use rusqlite::{params, Connection, Row, Transaction};
 use std::collections::HashMap;
@@ -71,7 +71,9 @@ impl Storage {
         conn.pragma_update(None, "foreign_keys", true)?;
 
         let mut report = OpenReport::default();
-        if version < SCHEMA_VERSION {
+        if version == SCHEMA_VERSION {
+            migrate::ensure_feature_columns(&mut conn)?;
+        } else {
             if migrate::has_v1_tables(&conn)? {
                 std::fs::copy(&path, dir.join("padvibe.db.v1.bak"))?;
                 report.reset_pad_devices = migrate::v1_to_v2(&mut conn)?;
@@ -84,6 +86,21 @@ impl Storage {
             tracing::warn!("pads.json import failed: {e}");
         }
         Ok((Storage { conn }, report))
+    }
+
+    /// An empty v2 database in memory: what the app runs on when the real one cannot be opened
+    /// (the UI then shows the blocking startup error and nothing is written to disk).
+    pub fn in_memory() -> Result<Storage> {
+        let mut conn = Connection::open_in_memory()?;
+        migrate::create_v2(&mut conn)?;
+        Ok(Storage { conn })
+    }
+
+    /// A raw value from the settings table.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let mut q = self.conn.prepare("SELECT value FROM settings WHERE key = ?")?;
+        let mut rows = q.query_map([key], |r| r.get::<_, Option<String>>(0))?;
+        Ok(rows.next().transpose()?.flatten())
     }
 
     pub fn load_groups(&self) -> Result<Vec<PadGroup>> {
@@ -134,6 +151,8 @@ impl Storage {
             grid_columns: map.get("gridColumns").and_then(|v| v.parse().ok()).unwrap_or(d.grid_columns),
             theme_mode: map.get("themeMode").map_or(ThemeMode::System, |v| ThemeMode::from_db(v)),
             midi_device_name: map.get("midiDeviceName").cloned(),
+            pad_remaining: map.get("padRemaining").map_or(d.pad_remaining, |v| v != "false"),
+            global_hotkeys: map.get("globalHotkeys").map_or(d.global_hotkeys, |v| v == "true"),
         })
     }
 
@@ -207,6 +226,8 @@ impl Storage {
         upsert_setting(&tx, "webhookIntervalMs", &s.webhook_interval_ms.to_string())?;
         upsert_setting(&tx, "gridColumns", &s.grid_columns.to_string())?;
         upsert_setting(&tx, "themeMode", s.theme_mode.as_db())?;
+        upsert_setting(&tx, "padRemaining", &s.pad_remaining.to_string())?;
+        upsert_setting(&tx, "globalHotkeys", &s.global_hotkeys.to_string())?;
         Ok(tx.commit()?)
     }
 
@@ -229,18 +250,24 @@ fn upsert_pad(tx: &Transaction, group_id: &str, idx: usize, p: &Pad) -> rusqlite
     let channels = p.output_channels.as_ref().map(|c| serde_json::to_string(c).expect("int list serializes"));
     tx.prepare_cached(
         "INSERT INTO pads (group_id, idx, name, color, path, is_looping, keyboard_shortcut, midi_note, volume,
-                           is_background, fader_id, device_id, device_name, output_channels, filter_type, filter_frequency)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           is_background, fader_id, device_id, device_name, output_channels, filter_type, filter_frequency,
+                           play_mode, fade_in_ms, fade_out_ms, choke_group, kind, trim_start, trim_end, follow_next)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(group_id, idx) DO UPDATE SET
             name = excluded.name, color = excluded.color, path = excluded.path, is_looping = excluded.is_looping,
             keyboard_shortcut = excluded.keyboard_shortcut, midi_note = excluded.midi_note, volume = excluded.volume,
             is_background = excluded.is_background, fader_id = excluded.fader_id, device_id = excluded.device_id,
             device_name = excluded.device_name, output_channels = excluded.output_channels,
-            filter_type = excluded.filter_type, filter_frequency = excluded.filter_frequency",
+            filter_type = excluded.filter_type, filter_frequency = excluded.filter_frequency,
+            play_mode = excluded.play_mode, fade_in_ms = excluded.fade_in_ms, fade_out_ms = excluded.fade_out_ms,
+            choke_group = excluded.choke_group, kind = excluded.kind, trim_start = excluded.trim_start,
+            trim_end = excluded.trim_end, follow_next = excluded.follow_next",
     )?
     .execute(params![
         group_id, idx as i64, p.name, p.color, p.path, p.is_looping, p.keyboard_shortcut, p.midi_note, p.volume,
-        p.is_background, p.fader_id, p.device_id, p.device_name, channels, p.filter_type.as_db(), p.filter_frequency
+        p.is_background, p.fader_id, p.device_id, p.device_name, channels, p.filter_type.as_db(), p.filter_frequency,
+        p.play_mode.as_db(), p.fade_in_ms, p.fade_out_ms, p.choke_group, p.kind.as_db(), p.trim_start, p.trim_end,
+        p.follow_next
     ])?;
     Ok(())
 }
@@ -252,7 +279,7 @@ fn col<T: FromSql>(row: &Row, name: &str) -> Option<T> {
 
 fn pad_from_row(r: &Row) -> Pad {
     let d = Pad::default();
-    Pad {
+    let mut pad = Pad {
         name: col(r, "name").unwrap_or(d.name),
         path: col(r, "path"),
         color: col(r, "color").or(d.color),
@@ -267,5 +294,15 @@ fn pad_from_row(r: &Row) -> Pad {
         output_channels: col::<String>(r, "output_channels").and_then(|s| serde_json::from_str(&s).ok()),
         filter_type: col::<String>(r, "filter_type").map_or(FilterType::None, |s| FilterType::from_db(&s)),
         filter_frequency: col(r, "filter_frequency").unwrap_or(d.filter_frequency),
-    }
+        play_mode: col::<String>(r, "play_mode").map_or(d.play_mode, |s| PlayMode::from_db(&s)),
+        fade_in_ms: col::<i64>(r, "fade_in_ms").map_or(0, |v| v.clamp(0, MAX_FADE_MS as i64) as u32),
+        fade_out_ms: col::<i64>(r, "fade_out_ms").map_or(0, |v| v.clamp(0, MAX_FADE_MS as i64) as u32),
+        choke_group: col::<i64>(r, "choke_group").filter(|g| (1..=8).contains(g)).map(|g| g as u8),
+        kind: col::<String>(r, "kind").map_or(d.kind, |s| PadKind::from_db(&s)),
+        trim_start: col(r, "trim_start").unwrap_or(d.trim_start),
+        trim_end: col(r, "trim_end"),
+        follow_next: col::<i64>(r, "follow_next") == Some(1),
+    };
+    pad.normalize_features();
+    pad
 }
