@@ -203,3 +203,111 @@ fn waveform_has_100_peaks() {
     assert_eq!(peaks.len(), 100);
     assert!(peaks.iter().all(|p| (0.0..=1.0).contains(p)));
 }
+
+fn ipc(webview: &tauri::WebviewWindow<tauri::test::MockRuntime>, cmd: &str, body: Value) -> Result<Value, Value> {
+    get_ipc_response(
+        webview,
+        InvokeRequest {
+            cmd: cmd.into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(),
+            body: body.into(),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        },
+    )
+    .map(|b| b.deserialize::<Value>().unwrap())
+}
+
+#[test]
+fn pad_feature_commands_over_mock_ipc() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("tone.wav");
+    write_wav(&wav);
+    let (core, _) = start(&dir.path().join("data"));
+    let app = mock_builder()
+        .manage(core.clone())
+        .invoke_handler(padvibe_lib::commands::handler())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    let call = |cmd: &str, body: Value| ipc(&webview, cmd, body);
+    call("assign_file", json!({"i": 0, "path": wav.to_str().unwrap()})).unwrap();
+    call("assign_file", json!({"i": 1, "path": wav.to_str().unwrap()})).unwrap();
+
+    call("set_pad_play_mode", json!({"i": 0, "mode": "hold"})).unwrap();
+    call("set_pad_fades", json!({"i": 0, "fadeInMs": 100, "fadeOutMs": 200})).unwrap();
+    call("set_pad_choke", json!({"i": 0, "group": 3})).unwrap();
+    call("set_pad_follow", json!({"i": 0, "on": true})).unwrap();
+    call("set_pad_color", json!({"i": 0, "color": 0xFF112233u32})).unwrap();
+    call("set_pad_trim", json!({"i": 0, "start": 0.1, "end": 0.9})).unwrap();
+    call("set_pad_kind", json!({"i": 2, "kind": "stopAll"})).unwrap();
+    let p = &call("get_state", json!({})).unwrap()["banks"][0]["pads"];
+    assert_eq!(
+        (&p[0]["playMode"], &p[0]["fadeInMs"], &p[0]["fadeOutMs"], &p[0]["chokeGroup"], &p[0]["followNext"]),
+        (&json!("hold"), &json!(100), &json!(200), &json!(3), &json!(true))
+    );
+    assert_eq!((&p[0]["color"], &p[0]["trimStart"], &p[0]["trimEnd"]), (&json!(0xFF112233u32), &json!(0.1), &json!(0.9)));
+    assert_eq!(p[2]["kind"], "stopAll");
+
+    // Detected trim: the analysis runs outside the lock and the result is applied and returned.
+    let t = call("detect_pad_trim", json!({"i": 1})).unwrap();
+    assert!(t["start"].as_f64().unwrap() >= 0.0 && t["end"].as_f64().unwrap() > 0.9, "{t}");
+    assert_eq!(call("get_state", json!({})).unwrap()["banks"][0]["pads"][1]["trimEnd"], t["end"]);
+    assert_eq!(call("detect_pad_trim", json!({"i": 5})).unwrap_err(), json!("Invalid value"));
+
+    call("move_pad", json!({"from": 0, "to": 5, "mode": "copy"})).unwrap();
+    assert_eq!(call("get_state", json!({})).unwrap()["banks"][0]["pads"][5]["playMode"], "hold");
+    assert!(call("move_pad", json!({"from": 0, "to": 5, "mode": "teleport"})).is_err());
+
+    call("play_pad", json!({"i": 0})).unwrap();
+    call("trigger_release", json!({"i": 0})).unwrap();
+    call("trigger_release", json!({"i": 3})).unwrap(); // not hold: a no-op
+    call("panic_stop", json!({})).unwrap();
+
+    assert_eq!(call("prev_bank", json!({})).unwrap(), json!(false));
+    call("add_bank", json!({"name": "B"})).unwrap();
+    call("switch_tab", json!({"i": 0})).unwrap();
+    assert_eq!(call("next_bank", json!({})).unwrap(), json!(true));
+    assert_eq!(call("get_state", json!({})).unwrap()["activeBank"], 1);
+    assert_eq!(call("next_bank", json!({})).unwrap(), json!(false));
+    assert_eq!(call("set_pad_choke", json!({"i": 0, "group": 9})).unwrap_err(), json!("Invalid value"));
+    core.shutdown();
+}
+
+#[test]
+fn global_hotkeys_follow_the_setting_and_the_active_bank() {
+    use padvibe_lib::hotkeys::wanted;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = start(dir.path());
+    let snap = || core.with(|c| c.state_snapshot()).unwrap();
+    core.with(|c| c.set_pad_shortcut(1, Some("w".into()))).unwrap().unwrap();
+    assert!(wanted(&snap()).is_empty(), "off by default");
+    core.with(|c| c.set_setting("globalHotkeys", "true")).unwrap().unwrap();
+    let w = wanted(&snap());
+    assert_eq!((w.len(), w[1].as_deref(), w[0].as_deref()), (snap().banks[0].pads.len(), Some("W"), None));
+    core.with(|c| c.add_bank("B".into())).unwrap().unwrap();
+    core.with(|c| c.switch_tab(1)).unwrap().unwrap();
+    assert!(wanted(&snap()).iter().all(Option::is_none), "the other bank's keys");
+    core.with(|c| c.set_setting("globalHotkeys", "false")).unwrap().unwrap();
+    assert!(wanted(&snap()).is_empty());
+    core.shutdown();
+}
+
+#[test]
+fn menu_events_reach_the_ui() {
+    use padvibe_lib::menu;
+    use std::sync::Mutex;
+    use tauri::Listener;
+    let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+    let _main = WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    let got = Arc::new(Mutex::new(Vec::<String>::new()));
+    let g = got.clone();
+    app.listen_any("menu", move |e| g.lock().unwrap().push(serde_json::from_str(e.payload()).unwrap()));
+    for id in menu::UI_IDS.iter().chain(&[menu::NEXT_BANK, menu::PREV_BANK, "unknown"]) {
+        menu::on_event(app.handle(), tauri::menu::MenuEvent { id: (*id).into() });
+    }
+    // Bank switching is handled in Rust (no core managed here: a no-op), never sent to the UI.
+    assert_eq!(*got.lock().unwrap(), menu::UI_IDS.to_vec());
+}

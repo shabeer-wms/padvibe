@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main window: app commands, events and the native open-file dialog",
+  "description": "Main window: app commands, events, the native open-file dialog and the global hotkey status",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:allow-open"]
+  "permissions": ["core:default", "dialog:allow-open", "global-shortcut:allow-is-registered"]
 }
