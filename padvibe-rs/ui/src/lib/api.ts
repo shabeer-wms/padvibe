@@ -15,8 +15,8 @@ export const restartPad = (i: number) => invoke<void>('restart_pad', { i });
 export const assignFile = (i: number, path: string) => invoke<void>('assign_file', { i, path });
 export const clearPad = (i: number) => invoke<void>('clear_pad', { i });
 export const renamePad = (i: number, name: string) => invoke<void>('rename_pad', { i, name });
-/** Appends an empty pad to the active bank; the new state arrives through the `state` event. */
-export const addPad = () => invoke<void>('add_pad');
+/** Appends an empty pad (flagged background or not) to the active bank; the new state arrives through the `state` event. */
+export const addPad = (background: boolean) => invoke<void>('add_pad', { background });
 /** Rejects for the last remaining pad of the bank. Deletes the sample from the library if no other pad uses it. */
 export const removePad = (i: number) => invoke<void>('remove_pad', { i });
 

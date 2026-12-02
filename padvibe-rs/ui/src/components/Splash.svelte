@@ -3,6 +3,7 @@
   import { act } from '../lib/act';
   import { openSettings } from '../lib/dialogs';
   import { state as appState } from '../lib/stores';
+  import LogoMark from './LogoMark.svelte';
 
   /** Lets the user past a failed start (to edit pads without sound). */
   let { oncontinue }: { oncontinue?: () => void } = $props();
@@ -14,7 +15,7 @@
 </script>
 
 <div class="splash">
-  <svg width="64" height="64" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="7" fill="var(--accent-solid)" /><rect x="5.5" y="5.5" width="5.5" height="5.5" rx="1.6" fill="var(--on-solid)" /><rect x="13" y="5.5" width="5.5" height="5.5" rx="1.6" fill="var(--on-solid)" opacity="0.5" /><rect x="5.5" y="13" width="5.5" height="5.5" rx="1.6" fill="var(--on-solid)" opacity="0.5" /><rect x="13" y="13" width="5.5" height="5.5" rx="1.6" fill="var(--on-solid)" /></svg>
+  <LogoMark size={64} />
   <h1>PadVibe</h1>
   <p class="tag">Professional Audio Bus Engine</p>
 

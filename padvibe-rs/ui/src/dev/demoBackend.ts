@@ -207,9 +207,9 @@ const handlers: Record<string, (a: any) => unknown> = {
   clear_pad: ({ i }) => Object.assign(cur()[i], { path: null, name: '', state: 'empty', positionSeconds: 0, durationSeconds: 0, keyboardShortcut: null }),
   rename_pad: ({ i, name }) => { cur()[i].name = name; },
   // Like the core: an empty pad named `Pad <n>` at the end of the bank, and removal shifts the rest up.
-  add_pad: () => {
+  add_pad: ({ background }) => {
     const ps = cur();
-    ps.push({ ...mk('', 'wav', '', { color: ps.length }), name: `Pad ${ps.length + 1}` });
+    ps.push({ ...mk('', 'wav', '', { color: ps.length, isBackground: background === true }), name: `Pad ${ps.length + 1}` });
   },
   remove_pad: ({ i }) => {
     if (cur().length < 2) throw new Error('Cannot remove the last pad of a bank');

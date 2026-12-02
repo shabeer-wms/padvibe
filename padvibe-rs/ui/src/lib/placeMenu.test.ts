@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import menuPanelSource from '../components/MenuPanel.svelte?raw';
-import { placeMenu } from './placeMenu';
+import { placeMenu, placePopover } from './placeMenu';
 
 const vp = { w: 800, h: 600 };
 const point = (x: number, y: number) => ({ left: x, top: y, right: x, bottom: y });
@@ -50,5 +50,29 @@ describe('placeMenu', () => {
     const rule = /\n  \.menu \{([^}]*)\}/.exec(menuPanelSource)![1];
     expect(rule).toMatch(/max-height:\s*calc\(100vh - 8px\)/);
     expect(rule).toMatch(/overflow-y:\s*auto/);
+  });
+});
+
+describe('placePopover', () => {
+  const btn = { left: 700, right: 730, top: 10, bottom: 40 };
+
+  it('opens below the button with its right edge on the button right edge', () => {
+    expect(placePopover(btn, { w: 240, h: 200 }, vp)).toEqual({ left: 490, top: 44 });
+  });
+
+  it('flips up when there is no room below', () => {
+    const low = { left: 700, right: 730, top: 560, bottom: 590 };
+    expect(placePopover(low, { w: 240, h: 200 }, vp)).toEqual({ left: 490, top: 356 });
+  });
+
+  it('aligns to the left edge when the right-aligned popover would leave the viewport', () => {
+    const near = { left: 10, right: 40, top: 10, bottom: 40 };
+    expect(placePopover(near, { w: 240, h: 200 }, vp)).toEqual({ left: 10, top: 44 });
+  });
+
+  it('is always clamped inside the viewport', () => {
+    const p = placePopover({ left: 790, right: 800, top: 590, bottom: 600 }, { w: 500, h: 700 }, vp);
+    expect(p.left).toBeGreaterThanOrEqual(4);
+    expect(p.top).toBeGreaterThanOrEqual(4);
   });
 });
