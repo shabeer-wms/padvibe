@@ -4,7 +4,7 @@ import type { PadView } from './types';
 
 const pad = (keyboardShortcut: string | null, state: PadView['state'] = 'stopped'): PadView => ({
   name: 'p', path: '/a.wav', color: null, isLooping: false, keyboardShortcut, midiNote: null,
-  volume: 1, isBackground: false, faderId: null, deviceName: null, outputChannels: null,
+  volume: 1, isBackground: false, faderId: null, deviceName: null, outputChannels: null, sendProgram: true, programVolume: 1,
   filterType: 'none', filterFrequency: 20000,
   playMode: 'toggle', fadeInMs: 0, fadeOutMs: 0, chokeGroup: null, kind: 'sample', trimStart: 0, trimEnd: null, followNext: false, state, positionSeconds: 0, durationSeconds: 1,
 });

@@ -341,7 +341,7 @@ describe('PadTile', () => {
   const row = (l: string) => rows().find((e) => label(e) === l) as HTMLElement;
   const menuLayout = () =>
     [...document.body.querySelector('[role=menu]')!.children].map((c) =>
-      c.getAttribute('role') === 'separator' ? '---' : c.classList.contains('vol') ? 'Volume' : label(c),
+      c.getAttribute('role') === 'separator' ? '---' : c.classList.contains('vol') ? c.querySelector('.lbl')!.textContent : label(c),
     );
 
   it('menu_for_a_stopped_pad_lists_transport_toggles_volume_fader_file_and_danger_groups', () => {
@@ -349,7 +349,7 @@ describe('PadTile', () => {
     openMenu();
     expect(menuLayout()).toEqual([
       'Play', 'Restart', 'Stop', '---',
-      'Loop', 'Background pad', 'Volume', 'Mixer fader', '---',
+      'Loop', 'Background pad', 'Volume', 'To air', 'Air volume', 'Mixer fader', '---',
       'Replace file', 'Rename', 'Pad settings…', 'Colour', '---',
       'Remove pad', 'Clear pad',
     ]);
@@ -392,6 +392,8 @@ describe('PadTile', () => {
     ['Loop', 'set_pad_looping', { i: 3, on: false }, { isLooping: true }],
     ['Background pad', 'set_pad_background', { i: 3, on: true }, {}],
     ['Background pad', 'set_pad_background', { i: 3, on: false }, { isBackground: true }],
+    ['To air', 'set_pad_program', { i: 3, on: false, volume: 0.7 }, { sendProgram: true, programVolume: 0.7 }],
+    ['To air', 'set_pad_program', { i: 3, on: true, volume: 1 }, { sendProgram: false }],
   ] as const)('menu_%s_calls_%s', async (name, cmd, args, over) => {
     const tauri = mockTauri({ get_waveform: [] });
     comp = mount(PadTile, { target: document.body, props: { pad: pad(over as Partial<PadView>), index: 3 } });

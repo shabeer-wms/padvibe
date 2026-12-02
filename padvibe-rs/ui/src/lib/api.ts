@@ -1,7 +1,9 @@
 // One typed wrapper per Tauri command. Arguments are camelCase (Tauri maps them
 // to the snake_case Rust parameters). `i` is a pad index in the active bank.
 import { invoke } from '@tauri-apps/api/core';
-import type { FilterType, LearnTarget, PadKind, PlayMode, StateSnapshot } from './types';
+import type {
+  FilterType, InputConfig, InputDeviceView, LearnTarget, PadKind, PlayMode, StateSnapshot, StreamProfileInput,
+} from './types';
 
 export const getState = () => invoke<StateSnapshot>('get_state');
 
@@ -65,6 +67,9 @@ export const setPadFilter = (i: number, filterType: FilterType, hz: number) =>
   invoke<void>('set_pad_filter', { i, filterType, hz });
 export const assignPadFader = (i: number, fader: string | null) =>
   invoke<void>('assign_pad_fader', { i, fader });
+/** The pad's send to the Program (on-air) bus; `volume` is a fader position 0..1. */
+export const setPadProgram = (i: number, on: boolean, volume: number) =>
+  invoke<void>('set_pad_program', { i, on, volume });
 
 // Volumes (0..1). `idx` is the fader's index in `faders`.
 export const updatePadVolume = (i: number, volume: number) =>
@@ -110,3 +115,47 @@ export const setSetting = (key: string, value: string | number | boolean) =>
 export const getWaveform = (path: string) => invoke<number[]>('get_waveform', { path });
 export const openTimerWindow = () => invoke<void>('open_timer_window');
 export const restartEngine = () => invoke<void>('restart_engine');
+/** Opens (or focuses) a second webview window: `index.html?window=<name>`. */
+export const openWindow = (name: 'broadcast' | 'decks') => invoke<void>('open_window', { name });
+
+// Broadcast. Volumes are fader positions 0..1.
+export const listInputDevices = () => invoke<InputDeviceView[]>('list_input_devices');
+/** Creates (`id` null) or replaces an input; resolves with its id. */
+export const setInput = (input: InputConfig) => invoke<number>('set_input', { input });
+export const removeInput = (id: number) => invoke<void>('remove_input', { id });
+export const setInputVolume = (id: number, v: number) => invoke<void>('set_input_volume', { id, v });
+export const setProgramVolume = (v: number) => invoke<void>('set_program_volume', { v });
+/** `password` null keeps the stored one; resolves with the profile id. */
+export const streamProfileSave = (profile: StreamProfileInput, password: string | null) =>
+  invoke<number>('stream_profile_save', { profile, password });
+export const streamProfileDelete = (id: number) => invoke<void>('stream_profile_delete', { id });
+/** Connects once and disconnects; resolves with a status line (server name), rejects with the reason. */
+export const streamProfileTest = (profile: StreamProfileInput, password: string | null) =>
+  invoke<string>('stream_profile_test', { profile, password });
+export const streamGoLive = (id: number) => invoke<void>('stream_go_live', { id });
+export const streamStop = () => invoke<void>('stream_stop');
+/** Manual now-playing title; an empty string goes back to the automatic title. */
+export const streamSetTitle = (text: string) => invoke<void>('stream_set_title', { text });
+
+// Decks: `deck` is the deck index (0-based).
+export const deckLoad = (deck: number, path: string) => invoke<void>('deck_load', { deck, path });
+export const deckPlay = (deck: number) => invoke<void>('deck_play', { deck });
+export const deckPause = (deck: number) => invoke<void>('deck_pause', { deck });
+/** Playing: back to the cue point and pause. Paused: set the cue point here. */
+export const deckCue = (deck: number) => invoke<void>('deck_cue', { deck });
+export const deckSeek = (deck: number, seconds: number) => invoke<void>('deck_seek', { deck, seconds });
+export const deckVolume = (deck: number, v: number) => invoke<void>('deck_volume', { deck, v });
+export const deckRouting = (deck: number, toProgram: boolean, toCue: boolean) =>
+  invoke<void>('deck_routing', { deck, toProgram, toCue });
+export const deckCrossfader = (v: number) => invoke<void>('deck_crossfader', { v });
+export const deckSetPlaylist = (deck: number, playlistId: number | null) =>
+  invoke<void>('deck_set_playlist', { deck, playlistId });
+
+// Playlists
+/** Resolves with the new playlist's id. */
+export const playlistCreate = (name: string) => invoke<number>('playlist_create', { name });
+export const playlistAdd = (id: number, paths: string[]) => invoke<void>('playlist_add', { id, paths });
+export const playlistRemove = (id: number, itemId: number) => invoke<void>('playlist_remove', { id, itemId });
+/** Moves the item at `from` to `to` (indices in the list). */
+export const playlistMove = (id: number, from: number, to: number) =>
+  invoke<void>('playlist_move', { id, from, to });

@@ -319,6 +319,18 @@ describe('PadSettings', () => {
     expect(calls(t, 'cancel_learn')).toHaveLength(1);
   });
 
+  it('output_tab_to_air_switch_and_air_volume_send_the_program_send', async () => {
+    const t = setup({}, snap({ sendProgram: true, programVolume: 0.5 }));
+    openPadSettings(0);
+    flushSync();
+    tab('Output');
+    const sw = q<HTMLButtonElement>('[role=switch][aria-label="To air"]')!;
+    expect(sw.getAttribute('aria-checked')).toBe('true');
+    expect(q('[role=slider][aria-label="Applause air volume"]')!.getAttribute('aria-valuenow')).toBe('50');
+    click(sw);
+    await vi.waitFor(() => expect(t.lastArgs('set_pad_program')).toEqual({ i: 0, on: false, volume: 0.5 }));
+  });
+
   it('output_tab_channel_chips_only_when_device_has_more_than_2_channels_and_stereo_1_2_action', async () => {
     const t = setup({}, snap({}, {}, DEVICES));
     openPadSettings(0);

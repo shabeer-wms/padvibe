@@ -1,8 +1,9 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mockTauri } from '../test/mockTauri';
-import { state } from '../lib/stores';
-import type { EngineView, StateSnapshot } from '../lib/types';
+import { initialBroadcast } from '../dev/demoBroadcast';
+import { broadcast, state } from '../lib/stores';
+import type { BroadcastView, EngineView, StateSnapshot } from '../lib/types';
 import TopBar from './TopBar.svelte';
 
 let comp: ReturnType<typeof mount> | undefined;
@@ -11,6 +12,7 @@ afterEach(() => {
   comp = undefined;
   document.body.innerHTML = '';
   state.set(null);
+  broadcast.set(null);
   delete (window as unknown as { __padvibeDemo?: unknown }).__padvibeDemo;
 });
 
@@ -44,5 +46,37 @@ describe('TopBar engine chip', () => {
     const err = bar({ status: 'error', message: 'No device', sampleRate: null, deviceName: null }, false);
     expect(err.textContent).toContain('Engine error');
     expect(err.classList.contains('red')).toBe(true);
+  });
+});
+
+describe('TopBar broadcast chip', () => {
+  const chip = () => document.querySelector<HTMLButtonElement>('.onair')!;
+  const show = (b: Partial<BroadcastView> | null) => {
+    broadcast.set(b ? { ...initialBroadcast(), ...b } : null);
+    flushSync();
+    return chip();
+  };
+
+  it('says_off_air_connecting_live_with_listeners_and_reconnecting', () => {
+    bar(ready, false);
+    expect(show(null).textContent).toBe('Off air');
+    expect(chip().classList.contains('off')).toBe(true);
+    expect(show({ state: 'connecting' }).textContent).toBe('Connecting…');
+    expect(chip().classList.contains('amber')).toBe(true);
+    expect(show({ state: 'live', listeners: 12 }).textContent).toBe('LIVE · 12');
+    expect(chip().classList.contains('live')).toBe(true);
+    expect(chip().getAttribute('aria-label')).toBe('Broadcast: LIVE · 12');
+    expect(show({ state: 'live', listeners: null }).textContent).toBe('LIVE');
+    expect(show({ state: 'reconnecting' }).textContent).toBe('Reconnecting…');
+    expect(show({ state: 'idle' }).textContent).toBe('Off air');
+  });
+
+  it('opens_the_broadcast_window', async () => {
+    const t = mockTauri();
+    state.set({ banks: [], activeBank: 0, settings: {}, engine: ready } as unknown as StateSnapshot);
+    comp = mount(TopBar, { target: document.body, props: { ontogglemixer() {} } });
+    flushSync();
+    chip().click();
+    await vi.waitFor(() => expect(t.lastArgs('open_window')).toEqual({ name: 'broadcast' }));
   });
 });

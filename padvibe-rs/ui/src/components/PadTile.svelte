@@ -7,7 +7,7 @@
   import { get } from 'svelte/store';
   import {
     addFader, assignFile, assignPadFader, clearPad, movePad, playPad, removePad, renamePad, restartPad,
-    seekPad, setPadBackground, setPadColor, setPadLooping, skipPad, stopPad, triggerPadRestart,
+    seekPad, setPadBackground, setPadColor, setPadLooping, setPadProgram, skipPad, stopPad, triggerPadRestart,
     triggerRelease, updatePadVolume,
   } from '../lib/api';
   import { act } from '../lib/act';
@@ -261,6 +261,18 @@
         ariaLabel: `${pad.name || 'Pad'} volume`,
         value: pad.volume,
         onchange: (v) => act(updatePadVolume(index, v)),
+      },
+      {
+        label: 'To air',
+        checked: pad.sendProgram ?? true,
+        onselect: () => act(setPadProgram(index, !(pad.sendProgram ?? true), pad.programVolume ?? 1)),
+      },
+      {
+        kind: 'slider',
+        label: 'Air volume',
+        ariaLabel: `${pad.name || 'Pad'} air volume`,
+        value: pad.programVolume ?? 1,
+        onchange: (v) => act(setPadProgram(index, pad.sendProgram ?? true, v)),
       },
       {
         kind: 'submenu',

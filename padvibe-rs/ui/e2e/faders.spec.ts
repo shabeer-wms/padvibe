@@ -44,7 +44,7 @@ test('the_vertical_thumb_sits_at_the_ends_of_the_travel_and_the_drag_shows_a_db_
 test('a_horizontal_thumb_stays_inside_the_slider_at_both_ends', async ({ page }) => {
   await open(page);
   await page.locator('[data-pad="0"]').click({ button: 'right' });
-  const slider = page.locator('[role=menu] [role=slider]');
+  const slider = page.locator('[role=menu]').getByRole('slider', { name: 'Intro Jingle volume', exact: true });
   await slider.focus();
   for (let i = 0; i < 12; i++) await page.keyboard.press('PageDown');
   await expect.poll(() => now(slider)).toBe(0);

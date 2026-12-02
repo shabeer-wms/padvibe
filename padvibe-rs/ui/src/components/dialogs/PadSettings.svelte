@@ -3,7 +3,7 @@
   import {
     addFader, assignPadFader, clearPad, detectPadTrim, restartPad, seekPad, setPadBackground,
     setPadChoke, setPadColor, setPadFades, setPadFilter, setPadFollow, setPadKind, setPadLooping,
-    setPadMidi, setPadOutput, setPadPlayMode, setPadShortcut, setPadTrim, skipPad, stopPad,
+    setPadMidi, setPadOutput, setPadPlayMode, setPadProgram, setPadShortcut, setPadTrim, skipPad, stopPad,
     updatePadVolume,
   } from '../../lib/api';
   import { act } from '../../lib/act';
@@ -73,8 +73,10 @@
     sendFilter.flush();
   });
 
-  // what the volume slider draws (the dragged value while dragging), for the percent label
+  // what the volume sliders draw (the dragged value while dragging), for the percent labels
   let volume = $state(1);
+  let airVolume = $state(1);
+  const toAir = $derived(p?.sendProgram ?? true);
   let scrub = $state<number | null>(null);
   const progress = $derived(
     live && live.durationSeconds > 0 ? Math.min(1, live.positionSeconds / live.durationSeconds) : 0,
@@ -209,6 +211,7 @@
     if (p.faderId) act(assignPadFader(i, null));
     if (p.deviceName || p.outputChannels) act(setPadOutput(i, null, null));
     if (p.filterType !== 'none' || p.filterFrequency !== MAX_HZ) act(setPadFilter(i, 'none', MAX_HZ));
+    if (!toAir || (p.programVolume ?? 1) !== 1) act(setPadProgram(i, true, 1));
   }
 </script>
 
@@ -462,6 +465,17 @@
           onclear={() => act(setPadMidi(i, null))}
         />
       {:else}
+        {@render toggle('To air', 'Sends this pad to the Program mix that streams on air', toAir, (v) =>
+          act(setPadProgram(i, v, p.programVolume ?? 1)),
+        )}
+        <div class="d-row">
+          <div class="d-between">
+            <span class="d-label">Air volume</span>
+            <span class="d-val">{Math.round(airVolume * 100)}%</span>
+          </div>
+          <VolumeSlider label="{p.name || 'Pad'} air volume" value={p.programVolume ?? 1} onvolume={(v) => act(setPadProgram(i, toAir, v))} bind:shown={airVolume} />
+        </div>
+
         <div class="d-row">
           <div class="d-label spaced">Output device</div>
           <div class="d-list" role="group" aria-label="Output device">

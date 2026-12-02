@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import type { Readable } from 'svelte/store';
   import FaderControl from './FaderControl.svelte';
   import LevelMeter from './LevelMeter.svelte';
 
@@ -11,8 +12,10 @@
     meters: { channel: 'l' | 'r' | 'max'; scale?: number }[];
     onvolume: (v: number) => void;
     onname?: () => void;
+    /** Meter feed; the master bus by default. */
+    feed?: Readable<{ peakL: number; peakR: number } | null>;
   }
-  let { name, volume, cc = '', master = false, meters, onvolume, onname }: Props = $props();
+  let { name, volume, cc = '', master = false, meters, onvolume, onname, feed }: Props = $props();
 
   // what the fader draws (the dragged value while dragging); starts at the stored one
   // svelte-ignore state_referenced_locally
@@ -41,11 +44,11 @@
       {#if master}
         <!-- the master: a segmented stereo meter, L and R labelled -->
         <div class="meter">
-          <LevelMeter channel={m.channel} scale={m.scale} segmented width={9} height={186} />
+          <LevelMeter channel={m.channel} scale={m.scale} segmented width={9} height={186} {feed} />
           <span class="ch">{m.channel.toUpperCase()}</span>
         </div>
       {:else}
-        <LevelMeter channel={m.channel} scale={m.scale} />
+        <LevelMeter channel={m.channel} scale={m.scale} {feed} />
       {/if}
     {/each}
   </div>

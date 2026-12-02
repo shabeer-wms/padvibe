@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { engineStatus, state as appState } from '../lib/stores';
+  import { openWindow } from '../lib/api';
+  import { act } from '../lib/act';
+  import { broadcast, engineStatus, state as appState } from '../lib/stores';
   import { paintColor, paintMode } from '../lib/padModes';
   import { paletteEntries } from '../lib/theme';
   import BankTabs from './BankTabs.svelte';
@@ -35,6 +37,13 @@
   };
   const close = () => (pop = null);
   const midi = $derived($appState?.settings.midiDeviceName ?? 'No MIDI');
+  const air = $derived.by(() => {
+    const b = $broadcast;
+    if (b?.state === 'live') return { cls: 'live', text: b.listeners != null ? `LIVE · ${b.listeners}` : 'LIVE' };
+    if (b?.state === 'connecting') return { cls: 'amber', text: 'Connecting…' };
+    if (b?.state === 'reconnecting') return { cls: 'amber', text: 'Reconnecting…' };
+    return { cls: 'off', text: 'Off air' };
+  });
 </script>
 
 <header>
@@ -59,6 +68,9 @@
   </div>
   <div class="grow"></div>
 
+  <button class="chip onair {air.cls}" aria-label="Broadcast: {air.text}" title="Open the Broadcast window" onclick={() => act(openWindow('broadcast'))}>
+    <span class="dot"></span><span class="label">{air.text}</span>
+  </button>
   <button class="chip status {ui.cls}" title={demo ? 'No audio engine: sample data only' : (engine?.message ?? ui.text)} aria-haspopup="menu" aria-expanded={pop?.id === 'engine'} onclick={(e) => toggle('engine', e)}>
     <span class="dot"></span><span class="label">{ui.text}</span>
   </button>
@@ -208,6 +220,25 @@
   }
   .drawer-toggle {
     display: none;
+  }
+  .onair {
+    gap: 7px;
+    border-color: transparent;
+    font-weight: 550;
+  }
+  .onair .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 3px;
+    background: currentColor;
+  }
+  .onair.off {
+    color: var(--sec);
+    background: var(--raised);
+  }
+  .onair.live {
+    color: var(--on-solid);
+    background: var(--red);
   }
 
   /* Below 900 px the chips collapse to icon buttons and the mixer moves into a drawer. */

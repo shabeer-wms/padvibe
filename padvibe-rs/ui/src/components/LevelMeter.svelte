@@ -1,6 +1,7 @@
 <script lang="ts">
   import { holdMarkerVisible, MeterBallistics } from '../lib/ballistics';
   import { cssVar, fitCanvas, themeEpoch } from '../lib/canvas';
+  import type { Readable } from 'svelte/store';
   import { levels } from '../lib/stores';
 
   let {
@@ -9,6 +10,7 @@
     height = 200,
     width = 6,
     segmented = false,
+    feed = levels,
   }: {
     channel?: 'l' | 'r' | 'max';
     scale?: number;
@@ -16,6 +18,8 @@
     width?: number;
     /** LED-style: 3 px segments with 1 px gaps (the master's stereo meter). */
     segmented?: boolean;
+    /** Where the peaks come from; the master bus by default. */
+    feed?: Readable<{ peakL: number; peakR: number } | null>;
   } = $props();
 
   let canvas: HTMLCanvasElement;
@@ -64,7 +68,7 @@
   }
 
   $effect(() => {
-    const unsub = levels.subscribe((l) => {
+    const unsub = feed.subscribe((l) => {
       if (!l) return;
       const peak = channel === 'l' ? l.peakL : channel === 'r' ? l.peakR : Math.max(l.peakL, l.peakR);
       pending = Math.max(pending, peak * scale);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatRemaining, formatTime, gridColumns } from './format';
+import { formatElapsed, formatRemaining, formatTime, gridColumns } from './format';
 
 describe('format', () => {
   it('time_formats', () => {
@@ -8,6 +8,12 @@ describe('format', () => {
     expect(formatTime(65.9)).toBe('1:05');
     expect(formatTime(3600)).toBe('60:00');
     expect(formatTime(-3)).toBe('0:00');
+  });
+
+  it('elapsed_is_h_mm_ss', () => {
+    expect(formatElapsed(0)).toBe('0:00:00');
+    expect(formatElapsed(3725.9)).toBe('1:02:05');
+    expect(formatElapsed(-4)).toBe('0:00:00');
   });
 
   it('remaining_rounds', () => {

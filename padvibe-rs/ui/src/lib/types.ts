@@ -28,6 +28,10 @@ export interface PadView {
   trimStart: number;
   trimEnd: number | null;
   followNext: boolean;
+  /** Feeds the Program (on-air) bus; default true. */
+  sendProgram: boolean;
+  /** Fader position 0..1 of the pad's Program send; default 1. */
+  programVolume: number;
   state: PadState;
   positionSeconds: number;
   durationSeconds: number;
@@ -95,6 +99,9 @@ export interface StateSnapshot {
   logPath: string;
   learning: boolean;
   startupError: string | null;
+  /** Optional until every core build sends them; the UI shows "Off air" and no decks without. */
+  broadcast?: BroadcastView;
+  decks?: DecksView;
 }
 
 export interface TransportPad {
@@ -134,3 +141,117 @@ export interface FileDrop {
   x: number;
   y: number;
 }
+
+// ---- Broadcast and decks (spec 2026-12-02-broadcast-design.md, Shared contract) ----
+
+export type StreamState = 'idle' | 'connecting' | 'live' | 'reconnecting';
+export type StreamKind = 'libretimeMain' | 'libretimeShow' | 'icecast';
+export type StreamFormat = 'mp3' | 'opus';
+export interface StereoLevel {
+  l: number;
+  r: number;
+}
+
+export interface StreamProfileView {
+  id: number;
+  name: string;
+  kind: StreamKind;
+  host: string;
+  port: number;
+  mount: string;
+  user: string;
+  /** The password itself never leaves the core (it lives in the OS keychain). */
+  hasPassword: boolean;
+  tls: boolean;
+  format: StreamFormat;
+  bitrate: number;
+  sampleRate: number;
+  channels: 1 | 2;
+  nameTag: string;
+  description: string;
+  genre: string;
+  public: boolean;
+}
+
+export interface InputView {
+  id: number;
+  deviceName: string;
+  /** 0-based device channels: one mono channel (`[c, null]`) or a stereo pair. */
+  channels: [number, number | null];
+  name: string;
+  volume: number;
+  mute: boolean;
+  toProgram: boolean;
+  monitor: boolean;
+  talkover: boolean;
+  level: StereoLevel;
+  status: 'ok' | 'noSignal';
+}
+
+export interface BroadcastView {
+  state: StreamState;
+  profileId: number | null;
+  error: string | null;
+  elapsedS: number;
+  listeners: number | null;
+  title: string;
+  programVolume: number;
+  duckDb: number;
+  programPeak: StereoLevel;
+  profiles: StreamProfileView[];
+  inputs: InputView[];
+  cueDevice: string | null;
+  cueChannels: [number, number] | null;
+  autoConnect: boolean;
+}
+
+export interface DeckView {
+  index: number;
+  path: string | null;
+  title: string;
+  positionS: number;
+  durationS: number;
+  playing: boolean;
+  volume: number;
+  toProgram: boolean;
+  toCue: boolean;
+  cueS: number | null;
+  level: StereoLevel;
+  playlistId: number | null;
+}
+
+export interface PlaylistItemView {
+  id: number;
+  path: string;
+  title: string;
+}
+
+export interface PlaylistView {
+  id: number;
+  name: string;
+  items: PlaylistItemView[];
+}
+
+export interface DecksView {
+  count: number;
+  /** 0 = only deck 1, 0.5 = both, 1 = only deck 2. */
+  crossfader: number;
+  decks: DeckView[];
+  playlists: PlaylistView[];
+  /** PROPOSED (not in the shared contract yet): set with the `deckAutoNext` setting. */
+  autoNext?: boolean;
+  /** PROPOSED (not in the shared contract yet): crossfade length in ms, `deckFadeMs` setting. */
+  fadeMs?: number;
+}
+
+/** `list_input_devices` result. */
+export interface InputDeviceView {
+  name: string;
+  channels: number;
+}
+
+/** What `stream_profile_save` / `stream_profile_test` take: the view without the derived `hasPassword`; `id` null creates. */
+export type StreamProfileInput = Omit<StreamProfileView, 'id' | 'hasPassword'> & { id: number | null };
+
+/** What `set_input` takes: the view without the live fields and the volume (`set_input_volume`); `id` null creates. */
+export type InputConfig = Omit<InputView, 'id' | 'volume' | 'level' | 'status'> & { id: number | null };

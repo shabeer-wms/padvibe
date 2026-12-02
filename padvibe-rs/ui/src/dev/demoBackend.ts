@@ -10,10 +10,13 @@
 //   __padvibeDemo.midiSweep(7, 0, 127, 2000)  sweep it in 7-bit steps at ~100 Hz over 2 s (returns a
 //                                             promise); watch the on-screen fader follow smoothly
 //   __padvibeDemo.setState({ ... })           replace parts of the snapshot (used by the e2e specs)
+//   __padvibeDemo.dropStream()                the stream server hangs up (it reconnects 1.5 s later)
+//   __padvibeDemo.fileDrop(['/a.mp3'], x, y)  a native file drop at a point, as the shell emits it
 import { emit } from '@tauri-apps/api/event';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { formatRemaining } from '../lib/format';
 import type { BankView, PadView, StateSnapshot, TransportSnapshot } from '../lib/types';
+import { broadcastDemo, initialBroadcast, initialDecks } from './demoBroadcast';
 
 // Pad colours: most demo pads keep the default (the UI gives each slot a stable palette hue),
 // a few carry an explicit ARGB colour like the core stores.
@@ -27,6 +30,7 @@ const mk = (name: string, ext: string, d: string, over: Partial<PadView>): PadVi
   keyboardShortcut: null, midiNote: null, volume: 1, isBackground: false, faderId: null,
   deviceName: null, outputChannels: null, filterType: 'none', filterFrequency: 20000,
   playMode: 'toggle', fadeInMs: 0, fadeOutMs: 0, chokeGroup: null, kind: 'sample', trimStart: 0, trimEnd: null, followNext: false,
+  sendProgram: true, programVolume: 1,
   state: name ? 'stopped' : 'empty', positionSeconds: 0, durationSeconds: d ? dur(d) : 0, ...over,
 });
 
@@ -60,6 +64,9 @@ const urlTheme = query.get('theme');
 // ?splash=1 starts with the engine opening for 3 s, ?splash=error with a failed engine,
 // ?splash=fatal with a database from a newer version: for looking at the start-up screens.
 const urlSplash = query.get('splash');
+// The broadcast and deck sections are fixed objects: the demo clock below holds them.
+const air0 = initialBroadcast();
+const decks0 = initialDecks();
 const snap: StateSnapshot = {
   banks, activeBank: 0, masterVolume: 0.9,
   faders: [
@@ -80,7 +87,7 @@ const snap: StateSnapshot = {
   midiDevices: [{ name: 'RODECaster Pro', connected: true }, { name: 'Launchpad Mini', connected: false }],
   engine: { status: 'ready', message: null, sampleRate: 48000, deviceName: 'Scarlett 2i2' },
   http: { kind: 'running' }, timerSocket: { kind: 'running' }, localIp: '192.168.1.20',
-  logPath: '/demo/padvibe.log', learning: false,
+  logPath: '/demo/padvibe.log', learning: false, broadcast: air0, decks: decks0,
   startupError: urlSplash === 'fatal' ? 'This database was created by a newer version of PadVibe (schema 9). Install the latest PadVibe to open it.' : null,
 };
 if (urlSplash === '1') snap.engine = { status: 'starting', message: 'Opening Scarlett 2i2…', sampleRate: null, deviceName: null };
@@ -96,6 +103,7 @@ play(banks[0].pads[1], 0.46 * dur('1:30'));
 play(banks[0].pads[16], 0.3 * dur('4:00'));
 
 const pushState = () => emit('state', structuredClone(snap));
+const air = broadcastDemo(air0, decks0, () => void pushState());
 
 // The core marks the state dirty on continuous changes and emits at most 30 snapshots a second:
 // the first goes out at once, the rest wait for the next slot and carry the newest values.
@@ -156,6 +164,7 @@ function start(p: PadView, from = 0) {
   if (p.chokeGroup != null)
     cur().forEach((o) => o !== p && o.chokeGroup === p.chokeGroup && o.path !== p.path && o.state === 'playing' && Object.assign(o, { state: 'stopped', positionSeconds: 0 }));
   Object.assign(p, { state: 'starting', positionSeconds: from }); // the engine confirms the voice a moment later
+  air.padStarted(p);
   setTimeout(() => { if (p.state === 'starting') { p.state = 'playing'; pushTransport(); } }, 150);
 }
 
@@ -339,6 +348,7 @@ const handlers: Record<string, (a: any) => unknown> = {
   },
   set_fader_midi: ({ id, cc }) => { snap.faders.find((f) => f.id === id)!.midiCc = cc; },
   set_setting: ({ key, value }) => {
+    if (air.setting(key, value)) return;
     setSetting(key, value);
     if (key === 'bufferFrames') restartEngine();
   },
@@ -360,6 +370,9 @@ const handlers: Record<string, (a: any) => unknown> = {
   restart_engine: restartEngine,
   // The popup is a separate demo instance, so it shows 00:00: only the real app shares one engine.
   open_timer_window: () => { window.open('?window=timer', 'padvibe-timer', 'popup,width=260,height=56'); },
+  open_window: ({ name }) => { window.open(`?window=${name}`, `padvibe-${name}`, 'popup,width=1100,height=760'); },
+  set_pad_program: ({ i, on, volume }) => Object.assign(cur()[i], { sendProgram: on, programVolume: volume }),
+  ...air.handlers,
   start_learn: ({ target }) => startLearn(target),
   cancel_learn: () => { clearTimeout(learnTimer); snap.learning = false; },
   update_fader_volume: ({ idx, volume }) => setFaderVolume(snap.faders[idx], volume),
@@ -383,8 +396,8 @@ const handlers: Record<string, (a: any) => unknown> = {
 };
 // Commands that change the snapshot (not just transport) re-publish it afterwards.
 // Continuous volume changes are coalesced (see pushCoalesced).
-const continuous = new Set(['update_fader_volume', 'update_master_volume', 'update_pad_volume']);
-const quiet = new Set(['get_state', 'get_waveform', 'plugin:dialog|open', 'play_pad', 'stop_pad', 'stop_all', 'restart_pad', 'seek_pad', 'skip_pad', 'trigger_release', 'trigger_pad_restart', 'panic_stop']);
+const continuous = new Set(['update_fader_volume', 'update_master_volume', 'update_pad_volume', 'set_input_volume', 'set_program_volume', 'deck_volume', 'deck_crossfader']);
+const quiet = new Set(['get_state', 'get_waveform', 'plugin:dialog|open', 'list_input_devices', 'stream_profile_test', 'play_pad', 'stop_pad', 'stop_all', 'restart_pad', 'seek_pad', 'skip_pad', 'trigger_release', 'trigger_pad_restart', 'panic_stop']);
 
 export function startDemo() {
   if (urlSplash === '1') restartEngine();
@@ -395,12 +408,18 @@ export function startDemo() {
   // normal state event. Only the demo defines it; inside Tauri this file is never loaded.
   (window as unknown as { __padvibeDemo: unknown }).__padvibeDemo = {
     setState(partial: Partial<StateSnapshot>) {
-      Object.assign(snap, structuredClone(partial));
+      // the broadcast and deck sections are patched in place: the demo clock holds them
+      const { broadcast, decks, ...rest } = structuredClone(partial);
+      Object.assign(snap, rest);
+      Object.assign(air0, broadcast);
+      Object.assign(decks0, decks);
       return pushState();
     },
     midiCc,
     /** A native app-menu item, as the shell emits it (`menu` event with the item id). */
     menu: (id: string) => emit('menu', id),
+    dropStream: () => air.drop(),
+    fileDrop: (paths: string[], x: number, y: number) => emit('file_drop', { paths, x, y }),
     /** Feeds only the 7-bit steps that change, ~100 per second at most, like a real controller. */
     midiSweep(cc: number, from: number, to: number, ms: number) {
       const steps = Math.max(1, Math.round(ms / 10));
@@ -449,8 +468,13 @@ export function startDemo() {
   }, 100);
 
   // Smooth pseudo-random master peaks while anything plays, silence otherwise.
+  let lastAir = performance.now();
   setInterval(() => {
     const t = performance.now();
+    air.tick((t - lastAir) / 1000, t, cur());
+    lastAir = t;
+    void emit('broadcast', structuredClone(air0));
+    void emit('deckState', structuredClone(decks0));
     const voices = cur().filter((p) => p.state === 'playing').length;
     const lvl = (ph: number) => (voices ? Math.min(1, (0.3 + 0.15 * voices) * (0.55 + 0.45 * Math.abs(Math.sin(t / 170 + ph)) * (0.8 + 0.2 * Math.sin(t / 43 + ph)))) * snap.masterVolume : 0);
     const l = lvl(0), r = lvl(1.3);
