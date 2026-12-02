@@ -34,6 +34,13 @@ tauri-plugin-window-state = "=2.5.1"
 tauri-plugin-dialog = "=2.9.0"
 tauri-plugin-global-shortcut = "=2.4.1"
 local-ip-address = "=0.6.13"
+mp3lame-encoder = "=0.3.0"
+opus = "=0.4.0"
+ogg = "=0.9.2"
+tokio-rustls = { version = "=0.26.6", default-features = false }
+rustls-platform-verifier = "=0.7.1"
+base64 = "=0.23.1"
+percent-encoding = "=2.3.2"
 
 [[test]]
 # Native menus are created on the main thread (macOS): no libtest worker threads.
