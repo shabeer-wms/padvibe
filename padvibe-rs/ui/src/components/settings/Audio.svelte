@@ -167,6 +167,9 @@
 {/if}
 
 <style>
+  .d-seg {
+    align-self: flex-start;
+  }
   .who {
     width: 90px;
     flex: none;

@@ -41,6 +41,7 @@ export function initialBroadcast(): BroadcastView {
       { id: 2, deviceName: 'Dante Virtual Soundcard', channels: [2, 3], name: 'Studio feed', volume: 0.7, mute: false, toProgram: true, monitor: true, talkover: false, level: { l: 0, r: 0 }, status: 'noSignal' },
     ],
     cueDevice: null, cueChannels: null, autoConnect: false,
+    record: { recording: false, elapsedS: 0, file: null, error: null, dir: '/Users/demo/Music/PadVibe Recordings', format: 'mp3', bitrate: 192 },
     kbps: 0, bytesSent: 0, overruns: 0, reconnects: 0, connectedAtMs: null, bufferMs: 0, log: [],
   };
 }
@@ -191,6 +192,18 @@ export function broadcastDemo(b: BroadcastView, k: DecksView, push: () => void) 
       log('info', 'Stream stopped');
     },
     broadcast_log_clear: () => { b.log = []; },
+    record_start: () => {
+      const r = b.record!;
+      if (r.recording) return;
+      const stamp = new Date().toISOString().slice(0, 19).replace('T', ' ').replaceAll(':', '-');
+      Object.assign(r, { recording: true, elapsedS: 0, error: null, file: `${r.dir}/PadVibe ${stamp}.${r.format}` });
+      log('info', `Recording to ${r.file}`);
+    },
+    record_stop: () => {
+      if (!b.record!.recording) return;
+      b.record!.recording = false;
+      log('info', `Recording saved: ${b.record!.file}`);
+    },
     stream_set_title: ({ text }) => {
       manualTitle = String(text).trim();
       setTitle();
@@ -248,6 +261,11 @@ export function broadcastDemo(b: BroadcastView, k: DecksView, push: () => void) 
     };
     if (key === 'duckDb') b.duckDb = Math.min(0, Math.max(-30, Number(value)));
     else if (key === 'autoConnect') b.autoConnect = bool();
+    else if (key === 'recordDir') b.record!.dir = value || '/Users/demo/Music/PadVibe Recordings';
+    else if (key === 'recordFormat') {
+      if (value !== 'mp3' && value !== 'wav') throw new Error('Invalid value');
+      b.record!.format = value;
+    } else if (key === 'recordBitrate') b.record!.bitrate = Number(value);
     else if (key === 'deckAutoNext') k.autoNext = bool();
     else if (key === 'deckFadeMs') k.fadeMs = Math.min(10000, Math.max(0, Math.round(Number(value))));
     else return false;
@@ -258,6 +276,7 @@ export function broadcastDemo(b: BroadcastView, k: DecksView, push: () => void) 
 
   /** Advance clocks by `dt` seconds and compute meters at time `t` (ms); `pads` are the active bank's. */
   function tick(dt: number, t: number, pads: PadView[]) {
+    if (b.record!.recording) b.record!.elapsedS += dt;
     if (b.state === 'live') {
       b.elapsedS += dt;
       liveFor += dt;

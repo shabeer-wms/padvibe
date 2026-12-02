@@ -377,3 +377,32 @@ describe('broadcast window: dashboard', () => {
     expect(document.querySelector('aside[aria-label="Stream settings"]')).toBeNull();
   });
 });
+
+describe('broadcast window: recording', () => {
+  const record = initialBroadcast().record!;
+
+  it('records_and_stops_whether_or_not_live_and_shows_rec_with_the_time', async () => {
+    const t = await show();
+    click(button('Record'));
+    expect(calls(t, 'record_start')).toHaveLength(1);
+    broadcast.set({ ...initialBroadcast(), record: { ...record, recording: true, elapsedS: 65, file: '/rec/a.mp3' } });
+    flushSync();
+    expect(q('[aria-label="Recording"]').textContent).toBe('REC 0:01:05');
+    expect(document.body.textContent).toContain('/rec/a.mp3');
+    click(button('Stop recording'));
+    expect(calls(t, 'record_stop')).toHaveLength(1);
+  });
+
+  it('chooses_the_folder_format_and_bitrate', async () => {
+    const t = await show({}, { 'plugin:dialog|open': () => '/Volumes/air' });
+    expect(document.body.textContent).toContain(record.dir);
+    click(button('Choose folder'));
+    await vi.waitFor(() => expect(t.lastArgs('set_setting')).toEqual({ key: 'recordDir', value: '/Volumes/air' }));
+    const select = q<HTMLSelectElement>('select[aria-label="MP3 bitrate"]');
+    select.value = '320';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(t.lastArgs('set_setting')).toEqual({ key: 'recordBitrate', value: '320' });
+    click(button('WAV'));
+    expect(t.lastArgs('set_setting')).toEqual({ key: 'recordFormat', value: 'wav' });
+  });
+});

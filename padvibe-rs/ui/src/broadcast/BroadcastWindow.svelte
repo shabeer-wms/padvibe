@@ -7,7 +7,7 @@
   import { onDestroy } from 'svelte';
   import '../components/dialogs/dialog.css';
   import {
-    setProgramVolume, setSetting, streamGoLive, streamSetTitle, streamStop,
+    recordStart, recordStop, setProgramVolume, setSetting, streamGoLive, streamSetTitle, streamStop,
   } from '../lib/api';
   import { act } from '../lib/act';
   import { formatClock, formatElapsed } from '../lib/format';
@@ -20,6 +20,7 @@
   import EventLog from './EventLog.svelte';
   import { createHistory } from './history';
   import LiveInputs from './LiveInputs.svelte';
+  import RecordPanel from './RecordPanel.svelte';
   import ProfileEditor from './ProfileEditor.svelte';
   import StreamGraphs from './StreamGraphs.svelte';
 
@@ -99,6 +100,12 @@
         {/if}
       </button>
       <div class="grow"></div>
+      {#if b?.record?.recording}
+        <span class="rec" role="status" aria-label="Recording">REC {formatElapsed(b.record.elapsedS)}</span>
+        <button class="d-btn" onclick={() => act(recordStop())}>Stop recording</button>
+      {:else}
+        <button class="d-btn" disabled={!b?.record} onclick={() => act(recordStart())}>Record</button>
+      {/if}
       <button class="d-btn" aria-expanded={settingsOpen} aria-controls="stream-settings" onclick={() => (settingsOpen = !settingsOpen)}>Stream settings</button>
       {#if onAir}
         <button class="d-btn stop" onclick={() => act(streamStop())}>Stop</button>
@@ -187,6 +194,12 @@
           showListeners={b?.listeners != null}
         />
       </div>
+
+      {#if b?.record}
+        <section class="inputs wide" aria-label="Recording settings">
+          <RecordPanel record={b.record} />
+        </section>
+      {/if}
 
       <section class="inputs wide" aria-label="Live inputs">
         <LiveInputs />
@@ -434,6 +447,12 @@
   }
   .wide {
     grid-column: 1 / -1;
+  }
+  .rec {
+    color: var(--red);
+    font-family: var(--font-mono);
+    font-weight: 600;
+    white-space: nowrap;
   }
   .cap {
     display: flex;

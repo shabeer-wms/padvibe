@@ -2,6 +2,7 @@
   import { openWindow } from '../lib/api';
   import { act } from '../lib/act';
   import { broadcast, engineStatus, state as appState } from '../lib/stores';
+  import { formatElapsed } from '../lib/format';
   import { paintColor, paintMode } from '../lib/padModes';
   import { paletteEntries } from '../lib/theme';
   import BankTabs from './BankTabs.svelte';
@@ -68,8 +69,9 @@
   </div>
   <div class="grow"></div>
 
-  <button class="chip onair {air.cls}" aria-label="Broadcast: {air.text}" title="Open the Broadcast window" onclick={() => act(openWindow('broadcast'))}>
-    <span class="dot"></span><span class="label">{air.text}</span>
+  <button class="chip onair {air.cls}" aria-label="Broadcast: {air.text}{$broadcast?.record?.recording ? ', recording' : ''}" title="Open the Broadcast window" onclick={() => act(openWindow('broadcast'))}>
+    <span class="dot"></span><span class="label">{air.text}</span
+    >{#if $broadcast?.record?.recording}<span class="rec">REC {formatElapsed($broadcast.record.elapsedS)}</span>{/if}
   </button>
   <button class="chip status {ui.cls}" title={demo ? 'No audio engine: sample data only' : (engine?.message ?? ui.text)} aria-haspopup="menu" aria-expanded={pop?.id === 'engine'} onclick={(e) => toggle('engine', e)}>
     <span class="dot"></span><span class="label">{ui.text}</span>
@@ -235,6 +237,16 @@
   .onair.off {
     color: var(--sec);
     background: var(--raised);
+  }
+  .rec {
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--red);
+    color: var(--on-solid);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
   }
   .onair.live {
     color: var(--on-solid);

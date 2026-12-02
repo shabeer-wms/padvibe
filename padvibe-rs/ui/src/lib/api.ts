@@ -134,6 +134,8 @@ export const streamProfileTest = (profile: StreamProfileInput, password: string 
   invoke<string>('stream_profile_test', { profile, password });
 export const streamGoLive = (id: number) => invoke<void>('stream_go_live', { id });
 export const streamStop = () => invoke<void>('stream_stop');
+export const recordStart = () => invoke<void>('record_start');
+export const recordStop = () => invoke<void>('record_stop');
 /** Manual now-playing title; an empty string goes back to the automatic title. */
 export const streamSetTitle = (text: string) => invoke<void>('stream_set_title', { text });
 export const broadcastLogClear = () => invoke<void>('broadcast_log_clear');

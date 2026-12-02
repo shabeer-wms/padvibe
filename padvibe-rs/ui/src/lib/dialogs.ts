@@ -90,3 +90,6 @@ export const pickAudioFile = () =>
   invoke<string | null>('plugin:dialog|open', {
     options: { multiple: false, filters: [{ name: 'Audio', extensions: AUDIO_EXTENSIONS }] },
   });
+
+/** Native folder dialog; resolves null when cancelled. */
+export const pickFolder = () => invoke<string | null>('plugin:dialog|open', { options: { directory: true, multiple: false } });

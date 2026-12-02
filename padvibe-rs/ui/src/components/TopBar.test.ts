@@ -80,3 +80,18 @@ describe('TopBar broadcast chip', () => {
     await vi.waitFor(() => expect(t.lastArgs('open_window')).toEqual({ name: 'broadcast' }));
   });
 });
+
+describe('TopBar recording', () => {
+  it('shows_rec_and_the_elapsed_time_on_the_broadcast_chip_while_recording', () => {
+    bar(ready, false);
+    const record = { ...initialBroadcast().record!, recording: true, elapsedS: 75 };
+    broadcast.set({ ...initialBroadcast(), record });
+    flushSync();
+    const chip = document.querySelector<HTMLElement>('.onair')!;
+    expect(chip.textContent).toContain('REC 0:01:15');
+    expect(chip.getAttribute('aria-label')).toBe('Broadcast: Off air, recording');
+    broadcast.set({ ...initialBroadcast(), record: { ...record, recording: false } });
+    flushSync();
+    expect(chip.textContent).not.toContain('REC');
+  });
+});

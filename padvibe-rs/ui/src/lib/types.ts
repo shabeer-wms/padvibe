@@ -231,6 +231,22 @@ export interface BroadcastView {
   bufferMs?: number;
   /** The last 200 entries, oldest first. */
   log?: BroadcastLogEntry[];
+  /** Recording the Program mix to a file, live or not. */
+  record?: RecordView;
+}
+
+export interface RecordView {
+  recording: boolean;
+  /** Seconds of audio written by this (or the last) recording. */
+  elapsedS: number;
+  /** The file being written, or the last one. */
+  file: string | null;
+  error: string | null;
+  /** The folder the next recording goes to. */
+  dir: string;
+  format: 'mp3' | 'wav';
+  /** MP3 only, kbps. */
+  bitrate: number;
 }
 
 export interface BroadcastLogEntry {
