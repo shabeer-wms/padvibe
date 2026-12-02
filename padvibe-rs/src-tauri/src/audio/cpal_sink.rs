@@ -178,6 +178,8 @@ impl SinkFactory for CpalSinkFactory {
 /// The device's widest config at its default rate (a Dante receiver exposes all its channels),
 /// else its default.
 fn start_input(name: &str, mut capture: CaptureFn, lost: Arc<AtomicBool>) -> Result<(cpal::Stream, u32, u16), SinkError> {
+    // Breadcrumbs: a native driver crash leaves no panic, so the last line says where it died.
+    tracing::info!(device = name, "opening input stream");
     let host = host();
     let device = find_input(&host, name).ok_or_else(|| SinkError::NotFound(name.into()))?;
     let default = device.default_input_config().map_err(|e| SinkError::Open(e.to_string()))?;
@@ -225,6 +227,7 @@ fn start_input(name: &str, mut capture: CaptureFn, lost: Arc<AtomicBool>) -> Res
         other => return Err(SinkError::Open(format!("unsupported sample format {other}"))),
     };
     let stream = built.map_err(|e| SinkError::Open(e.to_string()))?;
+    tracing::info!(device = name, format = %supported.sample_format(), channels = config.channels, rate = config.sample_rate, "stream built, starting");
     stream.play().map_err(|e| SinkError::Open(e.to_string()))?;
     Ok((stream, config.sample_rate, config.channels))
 }
@@ -254,6 +257,7 @@ fn pick_config(device: &cpal::Device, channels: Option<u16>) -> Result<Supported
 }
 
 fn start_stream(name: &str, buffer_frames: u32, channels: Option<u16>, mut render: RenderFn, lost: Arc<AtomicBool>) -> Result<(cpal::Stream, u32, u16), SinkError> {
+    tracing::info!(device = name, host = host().id().name(), "opening output stream");
     let host = host();
     let device = find_output(&host, name).ok_or_else(|| SinkError::NotFound(name.into()))?;
     let supported = pick_config(&device, channels)?;
@@ -303,6 +307,7 @@ fn start_stream(name: &str, buffer_frames: u32, channels: Option<u16>, mut rende
         other => return Err(SinkError::Open(format!("unsupported sample format {other}"))),
     };
     let stream = built.map_err(|e| SinkError::Open(e.to_string()))?;
+    tracing::info!(device = name, format = %supported.sample_format(), channels = config.channels, rate = config.sample_rate, "stream built, starting");
     stream.play().map_err(|e| SinkError::Open(e.to_string()))?;
     Ok((stream, config.sample_rate, config.channels))
 }
