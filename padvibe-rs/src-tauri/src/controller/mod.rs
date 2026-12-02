@@ -34,6 +34,10 @@ mod library;
 mod midi;
 mod pads;
 mod playback;
+mod settings;
+
+pub use library::is_supported_audio;
+pub use settings::stored_buffer_frames;
 
 /// A start the engine has not confirmed by then is cancelled.
 const STARTING_EXPIRY: Duration = Duration::from_secs(2);
@@ -64,6 +68,8 @@ pub enum CtlError {
     LastBank,
     /// A pad, bank or fader name that is empty after trimming.
     EmptyName,
+    /// `set_setting` with a key it does not know.
+    UnknownSetting(String),
 }
 
 impl std::fmt::Display for CtlError {
@@ -78,6 +84,7 @@ impl std::fmt::Display for CtlError {
             CtlError::LastPad => f.write_str("A bank keeps at least one pad"),
             CtlError::LastBank => f.write_str("The last bank cannot be deleted"),
             CtlError::EmptyName => f.write_str("Name cannot be empty"),
+            CtlError::UnknownSetting(key) => write!(f, "Unknown setting: {key}"),
         }
     }
 }
@@ -172,6 +179,8 @@ pub struct Controller {
     active: usize,
     master_volume: f64,
     buffer_frames: u32,
+    /// Master levels of the latest engine snapshot.
+    levels: LevelsSnapshot,
 
     tracks: HashMap<String, Track>,
     /// Voices of the latest engine snapshot.
@@ -225,6 +234,7 @@ impl Controller {
         }
         let faders = storage.load_faders()?;
         let settings = storage.load_settings()?;
+        let buffer_frames = settings::stored_buffer_frames(&storage);
         Ok(Controller {
             storage,
             engine,
@@ -236,7 +246,8 @@ impl Controller {
             settings,
             active: 0,
             master_volume: 1.0,
-            buffer_frames: EngineSettings::default().buffer_frames,
+            buffer_frames,
+            levels: LevelsSnapshot::default(),
             tracks: HashMap::new(),
             voices: Vec::new(),
             devices: Vec::new(),
@@ -312,6 +323,14 @@ impl Controller {
             output_channels: pad.output_channels.clone(),
             filter_type: pad.filter_type,
             filter_frequency: pad.filter_frequency,
+            play_mode: pad.play_mode,
+            fade_in_ms: pad.fade_in_ms,
+            fade_out_ms: pad.fade_out_ms,
+            choke_group: pad.choke_group,
+            kind: pad.kind,
+            trim_start: pad.trim_start,
+            trim_end: pad.trim_end,
+            follow_next: pad.follow_next,
             state: self.state_of(pad),
             position_seconds: position,
             duration_seconds: duration,
@@ -362,6 +381,8 @@ impl Controller {
                 theme_mode: s.theme_mode,
                 midi_device_name: s.midi_device_name.clone(),
                 buffer_frames: self.buffer_frames,
+                pad_remaining: s.pad_remaining,
+                global_hotkeys: s.global_hotkeys,
             },
             master_volume: self.master_volume,
             audio_devices: self

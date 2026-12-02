@@ -18,6 +18,14 @@
           "outputChannels": null,
           "filterType": "none",
           "filterFrequency": 20000.0,
+          "playMode": "toggle",
+          "fadeInMs": 0,
+          "fadeOutMs": 0,
+          "chokeGroup": null,
+          "kind": "sample",
+          "trimStart": 0.0,
+          "trimEnd": null,
+          "followNext": false,
           "state": "stopped",
           "positionSeconds": 0.0,
           "durationSeconds": 0.0
@@ -34,7 +42,9 @@
     "gridColumns": 5,
     "themeMode": "system",
     "midiDeviceName": null,
-    "bufferFrames": 256
+    "bufferFrames": 256,
+    "padRemaining": true,
+    "globalHotkeys": false
   },
   "masterVolume": 1.0,
   "audioDevices": [{ "id": 0, "name": "Null Output", "channels": 2, "isDefault": true, "isSelected": true }],

@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::api::diagnostics::PortStatus;
 use crate::audio::mixer::BlockLevels;
 use crate::controller::LearnTarget;
-use crate::model::{FilterType, ThemeMode};
+use crate::model::{FilterType, PadKind, PlayMode, ThemeMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -36,6 +36,14 @@ pub struct PadView {
     pub output_channels: Option<Vec<u32>>,
     pub filter_type: FilterType,
     pub filter_frequency: f64,
+    pub play_mode: PlayMode,
+    pub fade_in_ms: u32,
+    pub fade_out_ms: u32,
+    pub choke_group: Option<u8>,
+    pub kind: PadKind,
+    pub trim_start: f64,
+    pub trim_end: Option<f64>,
+    pub follow_next: bool,
     pub state: PadState,
     pub position_seconds: f64,
     pub duration_seconds: f64,
@@ -68,6 +76,8 @@ pub struct SettingsView {
     pub theme_mode: ThemeMode,
     pub midi_device_name: Option<String>,
     pub buffer_frames: u32,
+    pub pad_remaining: bool,
+    pub global_hotkeys: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
