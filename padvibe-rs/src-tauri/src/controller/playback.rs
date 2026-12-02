@@ -151,6 +151,7 @@ impl Controller {
             end_seconds: pad.trim_end,
             fade_in_ms: pad.fade_in_ms,
             fade_out_ms: pad.fade_out_ms,
+            ..Default::default()
         });
         let t = self.tracks.entry(path).or_default();
         t.outstanding += 1;
@@ -489,6 +490,7 @@ impl Controller {
                 self.emitter.notice(&message);
                 self.engine_error = Some(message);
             }
+            EngineEvent::ProgramTapReady { .. } | EngineEvent::InputStatus { .. } => {} // broadcast wiring is not here yet
         }
         self.dirty = true;
     }

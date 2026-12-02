@@ -1,4 +1,5 @@
 use padvibe_lib::audio::engine::{Engine, EngineEvent, EngineHandle, EngineSettings, PlayRequest, STOPPED_BEFORE_START};
+use padvibe_lib::audio::program::InputConfig;
 use padvibe_lib::audio::sink::{NullSinkFactory, SinkFactory};
 use padvibe_lib::model::FilterType;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -54,7 +55,11 @@ struct Rig {
 }
 
 fn rig() -> Rig {
-    let sink = Arc::new(NullSinkFactory::default());
+    rig_on(NullSinkFactory::default())
+}
+
+fn rig_on(sink: NullSinkFactory) -> Rig {
+    let sink = Arc::new(sink);
     let h = Engine::start(sink.clone() as Arc<dyn SinkFactory>, EngineSettings::default()).unwrap();
     let ev = h.events();
     Rig { sink, h, ev, dir: tempfile::tempdir().unwrap() }
@@ -519,13 +524,31 @@ fn device_open_failure_is_retried() {
 
 #[test]
 fn render_callback_never_allocates_or_frees() {
-    let r = rig();
+    // The main device renders Program (a send, a talkover input, a remote device's ring); "Other"
+    // sends its Program sends through a drift ring; "Mic" is a live input.
+    let r = rig_on(NullSinkFactory::new(&[(DEV, 48000, 2), ("Other", 48000, 2)]).with_inputs(&[("Mic", 48000, 2)]));
     let long = r.wav("long.wav", RATE, 0.1);
     let blip = r.wav("blip.wav", 100, 0.1);
+    let mic = InputConfig { id: 1, device_name: "Mic".into(), channels: (0, Some(1)), volume: 1.0, mute: false, to_program: true, monitor: true, talkover: true };
+    r.h.set_input(mic);
+    match r.next_adopting() {
+        EngineEvent::InputStatus { id: 1, ok: true } => {}
+        e => panic!("expected the input open, got {e:?}"),
+    }
+    let o = r.wav("other.wav", RATE, 0.1);
+    let other = r.h.play(PlayRequest { device_name: Some("Other".into()), to_program: true, program_gain: 1.0, ..req(&o) });
+    match r.next_with(|| {
+        r.sink.pump("Other", 0);
+    }) {
+        EngineEvent::VoiceStarted { voice, .. } if voice == other => {}
+        e => panic!("expected VoiceStarted on Other, got {e:?}"),
+    }
     // Open the device and lock the null sink's own mutex once: std may allocate on a mutex's first
     // lock, and that belongs to the test double, not to the callback.
-    let w = r.h.play(req(&long));
+    let w = r.h.play(PlayRequest { to_program: true, program_gain: 0.5, ..req(&long) });
     r.started(w); // runs the callback, which adopts each voice before it counts as started
+    let mic_block = [0.2f32; 512 * 2];
+    r.sink.pump_input("Mic", &mic_block);
     let (a, b, c) = (r.h.play(req(&long)), r.h.play(req(&long)), r.h.play(req(&blip)));
     for id in [a, b, c] {
         r.started(id);
@@ -541,16 +564,23 @@ fn render_callback_never_allocates_or_frees() {
     r.h.set_volume(&long, 0.5);
     r.h.set_filter(&long, FilterType::LowPass, 2000.0);
     r.h.seek_path(&long, 0.25);
-    assert!(r.barrier().is_empty()); // every command above is in the callback's queue
-    // One pump applies Remove x3, loop, volume, filter and seek, and ends the blip.
+    r.h.set_program_send(&long, true, 0.7);
+    r.h.stop_path(&o); // a hand-back from the other device too
+    assert!(matches!(r.barrier()[..], [EngineEvent::VoiceFinished { voice, .. }] if voice == other)); // every command above is queued
+    // One pump per callback applies Remove x3, loop, volume, filter, seek and send, and ends the blip.
     ALLOCS.with(|n| n.set(0));
     FREES.with(|n| n.set(0));
     ARMED.with(|x| x.set(true));
+    r.sink.pump_input("Mic", &mic_block);
+    let captured = ALLOCS.with(|n| n.get());
+    let other_out = r.sink.pump("Other", 512); // kept: dropping it here would count
     let out = r.pump(512);
     ARMED.with(|x| x.set(false));
-    assert_eq!(ALLOCS.with(|n| n.get()), 1, "only the buffer pump returns may allocate");
-    assert_eq!(FREES.with(|n| n.get()), 0, "the callback must not free (or drop voices)");
+    assert_eq!(captured, 0, "the input callback must not allocate");
+    assert_eq!(ALLOCS.with(|n| n.get()), 2, "only the two buffer pump returns may allocate");
+    assert_eq!(FREES.with(|n| n.get()), 0, "the callbacks must not free (or drop voices)");
     assert!(out.iter().any(|s| *s != 0.0));
+    drop(other_out);
     // The blip's finish and the stopped voices are handled on the engine thread afterwards.
     assert_eq!(r.finished(), c);
 }

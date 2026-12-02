@@ -25,8 +25,10 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use super::cache::{AudioCache, Loaded};
 use super::decode::DecodeError;
 use super::devices::number_devices;
-use super::mixer::{mix_block_smoothed, BlockLevels, MixVoice, Smoothed, Source, VoiceMirror, VoiceParams};
-use super::sink::{DeviceInfo, OutputSink, RenderFn, SinkError, SinkFactory};
+use super::drift::{drift_ring, DriftWriter, DRIFT_TARGET_S};
+use super::mixer::{finish_bus, mix_voices, BlockLevels, MixVoice, Smoothed, Source, VoiceMirror, VoiceParams};
+use super::program::{InputBus, InputConfig, InputCtl, ProgramBus, ProgramCtl, Remote, PROGRAM_BLOCK};
+use super::sink::{CaptureFn, DeviceInfo, InputStream, OutputSink, RenderFn, SinkError, SinkFactory};
 use super::source::{CachedSource, Region};
 use super::stream_source::StreamSource;
 use crate::model::FilterType;
@@ -40,6 +42,15 @@ const CACHE_BUDGET: usize = 600 << 20;
 const STREAM_THRESHOLD: usize = 100 << 20;
 /// A failed open is retried once after this pause ("hardware not running" is often transient).
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(200);
+/// Frames each cross-device ring (input or other output into Program) holds.
+const RING_FRAMES: usize = 32768;
+/// Marks a cue companion's voice id: a copy of a voice on the cue device. Companions emit no
+/// events and are not in the snapshot; they follow their path's stop, seek, loop, filter and fade.
+const CUE_BIT: u64 = 1 << 62;
+
+fn is_cue(id: u64) -> bool {
+    id & CUE_BIT != 0
+}
 
 /// `PlayFailed` reason for a play stopped (or unloaded) before its voice started; the controller
 /// can treat it as a normal stop rather than an error.
@@ -73,6 +84,19 @@ pub struct PlayRequest {
     pub fade_in_ms: u32,
     /// Equal-power fade-out ending at the region end (non-looping voices only; 0: none).
     pub fade_out_ms: u32,
+    /// Also sends the voice to the Program bus, at `program_gain` (linear gain in `[0, 1]`,
+    /// independent of `volume`, after the fades). Music: talkover ducks it.
+    pub to_program: bool,
+    pub program_gain: f32,
+    /// Also plays a copy on the cue (headphone) device, pre-fader at unity, never to Program.
+    pub cue: Option<CueRoute>,
+}
+
+/// Where cue copies play: an output device and optionally its channel list (as `output_channels`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CueRoute {
+    pub device: String,
+    pub channels: Option<Vec<u32>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +109,19 @@ pub enum EngineEvent {
     DevicesChanged,
     EngineError(String),
     Wedged,
+    /// A new Program tap is ready (the main device opened or changed): take it with `program_tap`.
+    /// Sent only after the first `program_tap` call.
+    ProgramTapReady { rate: u32 },
+    /// A live input's device opened (`ok`) or is missing or lost ("No signal").
+    InputStatus { id: u64, ok: bool },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InputInfo {
+    pub id: u64,
+    /// L/R peaks before the fader.
+    pub level: [f32; 2],
+    pub ok: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +139,9 @@ pub struct EngineSnapshot {
     pub levels: BlockLevels,
     /// The engine thread died (an internal panic); nothing plays until it is restarted.
     pub engine_dead: bool,
+    /// Program L/R peaks after its limiter.
+    pub program_peak: [f32; 2],
+    pub inputs: Vec<InputInfo>,
 }
 
 #[derive(Debug)]
@@ -142,6 +182,11 @@ enum Cmd {
     Unload(String),
     Select(Option<String>),
     Refresh,
+    ProgramSend(String, bool, f32),
+    Cue(String, Option<CueRoute>),
+    SetInput(InputConfig),
+    RemoveInput(u64),
+    WantProgram,
     Quit,
     #[doc(hidden)]
     Panic,
@@ -156,6 +201,25 @@ enum AudioCmd {
     Looping(u64, bool),
     Volume(u64, f32),
     Filter(u64, FilterType, f32, u32),
+    Program(u64, f32),
+    /// Makes this device the main one (Some) or not (None); the old bus is handed back.
+    SetBus(Option<ProgramBus>),
+    /// Where a non-main device's Program sends go; the old writer is handed back.
+    SetSend(Option<DriftWriter>),
+    AddRemote(Remote),
+    RemoveRemote(u64),
+    AddInput(InputBus),
+    RemoveInput(u64),
+}
+
+/// What a callback hands back to the engine thread to be freed there.
+#[allow(dead_code)] // held only to be dropped on the engine thread
+enum Garbage {
+    Voice(MixVoice),
+    Bus(ProgramBus),
+    Send(DriftWriter),
+    Remote(Remote),
+    Input(InputBus),
 }
 
 /// Last block's levels, written by a callback.
@@ -191,6 +255,8 @@ struct Entry {
     announced: bool,
     /// Position when a fade-out was first commanded: reported instead of the cursor.
     faded_at: Option<f64>,
+    /// The request it was started with (a cue copy turned on later starts from it).
+    req: PlayRequest,
 }
 
 impl Entry {
@@ -289,6 +355,14 @@ struct Shared {
     cache_bytes: AtomicUsize,
     /// The last enumeration, numbered.
     devices: Mutex<Vec<DeviceInfo>>,
+    input_devices: Mutex<Vec<DeviceInfo>>,
+    /// The newest Program tap, until `program_tap` takes it.
+    tap: Mutex<Option<(Consumer<f32>, u32)>>,
+    inputs: Mutex<Vec<(u64, Arc<InputCtl>)>>,
+}
+
+fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn lock(s: &Shared) -> MutexGuard<'_, Table> {
@@ -308,6 +382,7 @@ struct Inner {
     events: Receiver<EngineEvent>,
     shared: Arc<Shared>,
     master: Arc<AtomicU32>,
+    program: Arc<ProgramCtl>,
     next_id: AtomicU64,
     thread: Option<JoinHandle<()>>,
     /// Disconnects when the engine thread has finished.
@@ -342,6 +417,7 @@ impl Engine {
         let (exited_tx, exited) = crossbeam_channel::bounded::<()>(0);
         let shared = Arc::new(Shared { running: Arc::new(AtomicBool::new(true)), ..Default::default() });
         let master = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let program = Arc::new(ProgramCtl::default());
         // Shutdown waits up to one deadline for device closes; allow for that plus a slow step.
         let join_timeout = settings.open_deadline * 2;
         let (job_tx, job_rx) = unbounded();
@@ -352,6 +428,12 @@ impl Engine {
             devices: HashMap::new(),
             shared: shared.clone(),
             master: master.clone(),
+            program: program.clone(),
+            bus_gen: 0,
+            next_serial: 1,
+            inputs: HashMap::new(),
+            input_token: 0,
+            want_program: false,
             events: ev_tx.clone(),
             selected: None,
             jobs: HashMap::new(),
@@ -380,6 +462,7 @@ impl Engine {
                 events,
                 shared,
                 master,
+                program,
                 next_id: AtomicU64::new(1),
                 thread: Some(thread),
                 exited,
@@ -487,7 +570,7 @@ impl EngineHandle {
         let voices = t
             .voices
             .iter()
-            .filter(|e| e.announced)
+            .filter(|e| e.announced && !is_cue(e.id))
             .map(|e| VoiceInfo {
                 voice: e.id,
                 path: e.path.clone(),
@@ -502,7 +585,66 @@ impl EngineHandle {
             rms_l: a.rms_l.max(b.rms_l),
             rms_r: a.rms_r.max(b.rms_r),
         });
-        EngineSnapshot { voices, levels, engine_dead: false }
+        drop(t);
+        let inputs = lk(&self.inner.shared.inputs).iter().map(|(id, c)| InputInfo { id: *id, level: c.level(), ok: c.ok() }).collect();
+        EngineSnapshot { voices, levels, engine_dead: false, program_peak: self.inner.program.peaks(), inputs }
+    }
+
+    /// Program bus gain: linear GAIN clamped to 0..=1 (callers apply `taper::position_to_gain`),
+    /// non-finite ignored; glides over 10 ms.
+    pub fn set_program_volume(&self, gain: f32) {
+        self.inner.program.set_volume(gain);
+    }
+
+    /// How far talkover ducks the music on Program, in dB, clamped to -30..=0 (default -12).
+    pub fn set_duck_db(&self, db: f32) {
+        self.inner.program.set_duck_db(db);
+    }
+
+    /// Opens (`on`) or closes the Program send of the path's voices (and of plays still queued),
+    /// at linear `gain`; glides over 10 ms.
+    pub fn set_program_send(&self, path: &str, on: bool, gain: f32) {
+        self.send(Cmd::ProgramSend(path.into(), on, sane_volume(gain)));
+    }
+
+    /// Starts (Some) or stops (None) the cue copy of the path's voices; a new copy starts at the
+    /// voice's current position.
+    pub fn set_cue(&self, path: &str, cue: Option<CueRoute>) {
+        self.send(Cmd::Cue(path.into(), cue));
+    }
+
+    /// Takes the newest Program tap: interleaved stereo f32 at the returned rate (the main
+    /// device's), about 2 s deep. None when none is waiting; the engine then opens the main
+    /// device if needed and `ProgramTapReady` follows. A tap ends (no more data) when the main
+    /// device changes or is lost; `ProgramTapReady` then announces its replacement. When the
+    /// reader falls behind, new frames are dropped and counted (`program_overruns`): the reader
+    /// should discard its backlog when that count moves.
+    pub fn program_tap(&self) -> Option<(Consumer<f32>, u32)> {
+        let tap = lk(&self.inner.shared.tap).take();
+        if tap.is_none() {
+            self.send(Cmd::WantProgram);
+        }
+        tap
+    }
+
+    /// Program frames dropped because the tap's reader was behind (never blocks the callback).
+    pub fn program_overruns(&self) -> u64 {
+        self.inner.program.overruns()
+    }
+
+    /// Adds or updates a live input (by `id`). Changing only fader, mute or flags applies at once;
+    /// a new device or channel choice reopens its capture stream. `InputStatus` reports the open.
+    pub fn set_input(&self, cfg: InputConfig) {
+        self.send(Cmd::SetInput(cfg));
+    }
+
+    pub fn remove_input(&self, id: u64) {
+        self.send(Cmd::RemoveInput(id));
+    }
+
+    /// Input (capture) devices from the last enumeration, numbered like `devices`.
+    pub fn input_devices(&self) -> Vec<DeviceInfo> {
+        lk(&self.inner.shared.input_devices).clone()
     }
 
     /// The output device for plays that name none (None: the system default). Voices already
@@ -579,7 +721,7 @@ struct Device {
     cmds: Producer<AudioCmd>,
     /// Commands waiting for room in `cmds`, kept in order.
     pending: VecDeque<AudioCmd>,
-    returned: Consumer<MixVoice>,
+    returned: Consumer<Garbage>,
     /// Voices sent and not yet handed back. Capped at MAX_VOICES, so the callback's voice list
     /// and its return queue can never fill up.
     in_flight: usize,
@@ -590,6 +732,12 @@ struct Device {
     beat_seen: (u64, Instant),
     /// Opened as the default-device fallback for a different name than its key.
     fallback: bool,
+    /// Identifies this stream's Program ring at the main device.
+    serial: u64,
+    /// Its callback holds the Program bus (it is the main device).
+    has_bus: bool,
+    /// The bus generation its Program sends are wired to (0: none).
+    wired: u64,
 }
 
 impl Device {
@@ -605,9 +753,11 @@ impl Device {
     }
 
     fn service(&mut self) {
-        while let Ok(voice) = self.returned.pop() {
-            drop(voice); // freed here, on the engine thread
-            self.in_flight -= 1;
+        while let Ok(g) = self.returned.pop() {
+            if matches!(g, Garbage::Voice(_)) {
+                self.in_flight -= 1;
+            }
+            drop(g); // freed here, on the engine thread
         }
         while let Some(cmd) = self.pending.pop_front() {
             if let Err(PushError::Full(cmd)) = self.cmds.push(cmd) {
@@ -630,7 +780,7 @@ impl Device {
 /// Opens a device stream. Touches no engine state: it runs on a helper thread.
 fn open_device(factory: &dyn SinkFactory, name: &str, buffer_frames: u32, want_channels: Option<u16>, master: &Arc<AtomicU32>) -> Result<Device, SinkError> {
     let (cmds, cmd_rx) = RingBuffer::new(CMD_QUEUE);
-    let (ret_tx, returned) = RingBuffer::new(MAX_VOICES);
+    let (ret_tx, returned) = RingBuffer::new(MAX_VOICES + 64);
     let levels = Arc::new(Levels::default());
     let stats = Arc::new(CallbackStats::default());
     let channels = Arc::new(AtomicUsize::new(0));
@@ -646,6 +796,9 @@ fn open_device(factory: &dyn SinkFactory, name: &str, buffer_frames: u32, want_c
         levels: levels.clone(),
         channels: channels.clone(),
         stats: stats.clone(),
+        prog: vec![0.0; PROGRAM_BLOCK * 2],
+        bus: None,
+        sends: None,
     };
     let f: RenderFn = Box::new(move |out| render.run(out));
     let sink = factory.open(name, buffer_frames, want_channels, f)?;
@@ -656,7 +809,7 @@ fn open_device(factory: &dyn SinkFactory, name: &str, buffer_frames: u32, want_c
     rate_cell.store(rate, Relaxed); // before `channels`, whose Release publishes it
     channels.store(ch as usize, Release);
     let beat_seen = (0, Instant::now());
-    Ok(Device { sink, rate, cmds, pending: VecDeque::new(), returned, in_flight: 0, levels, stats, adds_sent: 0, beat_seen, fallback: false })
+    Ok(Device { sink, rate, cmds, pending: VecDeque::new(), returned, in_flight: 0, levels, stats, adds_sent: 0, beat_seen, fallback: false, serial: 0, has_bus: false, wired: 0 })
 }
 
 /// Opens `key` ("" is the system default) the way the old engine recovered from PaMacCore -9986:
@@ -706,7 +859,7 @@ fn open_with_recovery(factory: &dyn SinkFactory, key: &str, buffer_frames: u32, 
 /// State owned by one device callback. `run` must not allocate, free, lock, log or block.
 struct Render {
     cmds: Consumer<AudioCmd>,
-    returned: Producer<MixVoice>,
+    returned: Producer<Garbage>,
     voices: Vec<MixVoice>,
     master: Arc<AtomicU32>,
     /// This bus's smoothed master gain; rebuilt at the device rate on the first block.
@@ -716,6 +869,12 @@ struct Render {
     levels: Arc<Levels>,
     channels: Arc<AtomicUsize>,
     stats: Arc<CallbackStats>,
+    /// This block's voice sends to Program (stereo, `PROGRAM_BLOCK` frames).
+    prog: Vec<f32>,
+    /// The main device renders Program here.
+    bus: Option<ProgramBus>,
+    /// Another device sends its Program sends to the main device through this ring.
+    sends: Option<DriftWriter>,
 }
 
 impl Render {
@@ -733,8 +892,23 @@ impl Render {
         } else {
             self.master_gain.set_target(target);
         }
-        let lv = mix_block_smoothed(&mut self.voices, &mut self.master_gain, out, channels);
-        self.levels.store(lv);
+        if channels == 0 {
+            out.fill(0.0);
+            self.levels.store(BlockLevels::default());
+            return;
+        }
+        let wants = self.bus.is_some() || self.sends.is_some();
+        for chunk in out.chunks_mut(PROGRAM_BLOCK * channels) {
+            let prog = &mut self.prog[..chunk.len() / channels * 2];
+            mix_voices(&mut self.voices, chunk, channels, if wants { Some(&mut *prog) } else { None });
+            if let Some(bus) = &mut self.bus {
+                bus.process(prog, chunk, channels);
+            } else if let Some(w) = &mut self.sends {
+                w.write(prog);
+            }
+            // ponytail: levels of the last chunk; one chunk unless a block exceeds PROGRAM_BLOCK.
+            self.levels.store(finish_bus(&mut self.master_gain, chunk, channels));
+        }
     }
 
     fn voice(&mut self, id: u64) -> Option<&mut MixVoice> {
@@ -750,14 +924,14 @@ impl Render {
                     // Unreachable given the engine's in-flight cap; end it so the engine reaps it.
                     v.finished = true;
                     v.publish();
-                    self.give_back(v);
+                    self.give_back(Garbage::Voice(v));
                 }
                 self.stats.adopted.fetch_add(1, Release);
             }
             AudioCmd::Remove(id) => {
                 if let Some(i) = self.voices.iter().position(|v| v.id == id) {
                     let v = self.voices.swap_remove(i);
-                    self.give_back(v);
+                    self.give_back(Garbage::Voice(v));
                 }
             }
             AudioCmd::Seek(id, frame) => {
@@ -785,10 +959,53 @@ impl Render {
                     v.set_filter(kind, hz, rate);
                 }
             }
+            AudioCmd::Program(id, g) => {
+                if let Some(v) = self.voice(id) {
+                    v.program.set_target(g);
+                }
+            }
+            AudioCmd::SetBus(bus) => {
+                if let Some(old) = std::mem::replace(&mut self.bus, bus) {
+                    self.give_back(Garbage::Bus(old));
+                }
+            }
+            AudioCmd::SetSend(w) => {
+                if let Some(old) = std::mem::replace(&mut self.sends, w) {
+                    self.give_back(Garbage::Send(old));
+                }
+            }
+            AudioCmd::AddRemote(r) => {
+                let rejected = match &mut self.bus {
+                    Some(b) => b.add_remote(r).err(),
+                    None => Some(r),
+                };
+                if let Some(r) = rejected {
+                    self.give_back(Garbage::Remote(r));
+                }
+            }
+            AudioCmd::RemoveRemote(serial) => {
+                if let Some(r) = self.bus.as_mut().and_then(|b| b.remove_remote(serial)) {
+                    self.give_back(Garbage::Remote(r));
+                }
+            }
+            AudioCmd::AddInput(i) => {
+                let rejected = match &mut self.bus {
+                    Some(b) => b.add_input(i).err(),
+                    None => Some(i),
+                };
+                if let Some(i) = rejected {
+                    self.give_back(Garbage::Input(i));
+                }
+            }
+            AudioCmd::RemoveInput(id) => {
+                if let Some(i) = self.bus.as_mut().and_then(|b| b.remove_input(id)) {
+                    self.give_back(Garbage::Input(i));
+                }
+            }
         }
     }
 
-    fn give_back(&mut self, v: MixVoice) {
+    fn give_back(&mut self, v: Garbage) {
         if let Err(PushError::Full(v)) = self.returned.push(v) {
             // ponytail: unreachable (in-flight voices <= queue size); leaking beats freeing here.
             std::mem::forget(v);
@@ -813,6 +1030,8 @@ enum JobKind {
     Open(String),
     Close(String),
     List,
+    OpenInput(u64),
+    CloseInput,
 }
 
 enum JobMsg {
@@ -820,7 +1039,9 @@ enum JobMsg {
     Progress,
     Opened(Result<Device, String>),
     Closed,
-    Listed(Vec<DeviceInfo>),
+    Listed(Vec<DeviceInfo>, Vec<DeviceInfo>),
+    /// (input id, open token, the stream, the ring's reader for the main device)
+    InputOpened(u64, u64, Result<Box<dyn InputStream>, String>, super::drift::DriftReader),
     Panicked,
 }
 
@@ -836,6 +1057,17 @@ enum Slot {
     Open(Device),
 }
 
+/// A configured live input, seen from the engine thread.
+struct InputSlot {
+    cfg: InputConfig,
+    ctl: Arc<InputCtl>,
+    stream: Option<Box<dyn InputStream>>,
+    /// The bus generation it is wired to (0: needs wiring).
+    gen: u64,
+    /// The latest open attempt; older results are closed unused.
+    token: u64,
+}
+
 struct Worker {
     factory: Arc<dyn SinkFactory>,
     settings: EngineSettings,
@@ -844,6 +1076,14 @@ struct Worker {
     devices: HashMap<String, Slot>,
     shared: Arc<Shared>,
     master: Arc<AtomicU32>,
+    program: Arc<ProgramCtl>,
+    /// Bumped each time a Program bus is built (a main device opened or changed).
+    bus_gen: u64,
+    next_serial: u64,
+    inputs: HashMap<u64, InputSlot>,
+    input_token: u64,
+    /// Someone asked for a tap: keep a main device open.
+    want_program: bool,
     events: Sender<EngineEvent>,
     /// Device for plays that name none (None: the system default).
     selected: Option<String>,
@@ -907,13 +1147,15 @@ impl Worker {
     fn fail_unstarted(&mut self) {
         for slot in self.devices.values_mut() {
             if let Slot::Opening(plays) = slot {
-                for (_, req) in plays.drain(..) {
-                    let _ = self.events.send(EngineEvent::PlayFailed { path: req.path, reason: ENGINE_STOPPED.into() });
+                for (id, req) in plays.drain(..) {
+                    if !is_cue(id) {
+                        let _ = self.events.send(EngineEvent::PlayFailed { path: req.path, reason: ENGINE_STOPPED.into() });
+                    }
                 }
             }
         }
         for e in self.take_where(|e| !e.announced) {
-            self.emit(EngineEvent::PlayFailed { path: e.path, reason: ENGINE_STOPPED.into() });
+            self.emit_for(e.id, EngineEvent::PlayFailed { path: e.path, reason: ENGINE_STOPPED.into() });
         }
     }
 
@@ -926,8 +1168,12 @@ impl Worker {
                 self.close_device(key, dev);
             }
         }
+        let streams: Vec<(u64, Box<dyn InputStream>)> = self.inputs.iter_mut().filter_map(|(id, s)| s.stream.take().map(|x| (*id, x))).collect();
+        for (_, stream) in streams {
+            self.close_input(stream);
+        }
         let end = Instant::now() + self.settings.open_deadline;
-        while self.jobs.values().any(|j| matches!(j.kind, JobKind::Close(_))) {
+        while self.jobs.values().any(|j| matches!(j.kind, JobKind::Close(_) | JobKind::CloseInput)) {
             let Ok((id, msg)) = self.job_rx.recv_deadline(end) else {
                 tracing::error!("an output stream did not close in time; leaving it behind");
                 break;
@@ -939,6 +1185,8 @@ impl Worker {
             if let JobMsg::Opened(Ok(dev)) = msg {
                 // A device that finished opening during shutdown: close it without waiting.
                 let _ = thread::Builder::new().name("padvibe-audio-close".into()).spawn(move || drop(dev));
+            } else if let JobMsg::InputOpened(_, _, Ok(stream), _) = msg {
+                let _ = thread::Builder::new().name("padvibe-audio-close".into()).spawn(move || drop(stream));
             }
         }
     }
@@ -946,6 +1194,17 @@ impl Worker {
     fn emit(&self, e: EngineEvent) {
         // ponytail: unbounded; the controller drains it. Bound it if a stuck reader ever matters.
         let _ = self.events.send(e);
+    }
+
+    /// Emits a voice's event unless it is a cue companion (those are silent).
+    fn emit_for(&self, id: u64, e: EngineEvent) {
+        if !is_cue(id) {
+            self.emit(e);
+        }
+    }
+
+    fn main_key(&self) -> String {
+        self.selected.clone().unwrap_or_default()
     }
 
     fn handle(&mut self, cmd: Cmd) {
@@ -990,25 +1249,26 @@ impl Worker {
             // Plays still waiting for their device take the change too (`patch_queued`).
             Cmd::Seek(path, secs) => {
                 // NaN and negatives go to 0; huge values saturate and the source clamps them.
-                self.patch_queued(&path, |r| r.start_seconds = secs.max(0.0));
+                self.patch_queued(&path, |_, r| r.start_seconds = secs.max(0.0));
                 self.for_path(&path, |e| {
                     e.seeks_sent += 1;
                     AudioCmd::Seek(e.id, (secs.max(0.0) * e.rate as f64) as usize)
                 });
             }
             Cmd::Looping(path, on) => {
-                self.patch_queued(&path, |r| r.looping = on);
+                self.patch_queued(&path, |_, r| r.looping = on);
                 self.for_path(&path, |e| {
                     e.looping = on;
                     AudioCmd::Looping(e.id, on)
                 });
             }
             Cmd::Volume(path, v) => {
-                self.patch_queued(&path, |r| r.volume = v);
-                self.for_path(&path, |e| AudioCmd::Volume(e.id, v));
+                // Cue copies are pre-fader: they stay at unity.
+                self.patch_queued(&path, |id, r| r.volume = if is_cue(id) { 1.0 } else { v });
+                self.for_path(&path, |e| AudioCmd::Volume(e.id, if is_cue(e.id) { 1.0 } else { v }));
             }
             Cmd::Filter(path, kind, hz) => {
-                self.patch_queued(&path, |r| (r.filter_type, r.filter_hz) = (kind, hz));
+                self.patch_queued(&path, |_, r| (r.filter_type, r.filter_hz) = (kind, hz));
                 self.for_path(&path, |e| AudioCmd::Filter(e.id, kind, hz, e.rate));
             }
             Cmd::Select(name) => {
@@ -1022,8 +1282,77 @@ impl Worker {
                 } else if matches!(self.devices.get(&key), Some(Slot::Open(d)) if d.fallback) {
                     self.spawn_list(); // still on a fallback: `listed` retries once the name shows up
                 }
+                self.rewire();
             }
             Cmd::Refresh => self.spawn_list(),
+            Cmd::ProgramSend(path, on, gain) => {
+                self.patch_queued(&path, |id, r| (r.to_program, r.program_gain) = (on && !is_cue(id), gain));
+                let g = if on { gain } else { 0.0 };
+                self.for_path(&path, |e| AudioCmd::Program(e.id, if is_cue(e.id) { 0.0 } else { g }));
+            }
+            Cmd::Cue(path, route) => {
+                self.drop_queued_where(|id, r| is_cue(id) && r.path == path);
+                self.remove_where(|e| is_cue(e.id) && e.path == path);
+                self.patch_queued(&path, |id, r| {
+                    if !is_cue(id) {
+                        r.cue = route.clone();
+                    }
+                });
+                if let Some(route) = route {
+                    let mains: Vec<(u64, PlayRequest)> = lock(&self.shared)
+                        .voices
+                        .iter()
+                        .filter(|e| e.path == path && !is_cue(e.id))
+                        .map(|e| (e.id, PlayRequest { start_seconds: e.position_s(), fade_in_ms: 0, cue: Some(route.clone()), ..e.req.clone() }))
+                        .collect();
+                    for (id, req) in mains {
+                        self.start_cue(id, &req);
+                    }
+                }
+            }
+            Cmd::SetInput(cfg) => {
+                let id = cfg.id;
+                let reopen = match self.inputs.get_mut(&id) {
+                    Some(slot) => {
+                        let moved = slot.cfg.device_name != cfg.device_name || slot.cfg.channels != cfg.channels;
+                        slot.ctl.apply(&cfg);
+                        slot.cfg = cfg;
+                        moved
+                    }
+                    None => {
+                        let ctl = Arc::new(InputCtl::default());
+                        ctl.apply(&cfg);
+                        lk(&self.shared.inputs).push((id, ctl.clone()));
+                        self.inputs.insert(id, InputSlot { cfg, ctl, stream: None, gen: 0, token: 0 });
+                        true
+                    }
+                };
+                if reopen {
+                    if let Some(slot) = self.inputs.get_mut(&id) {
+                        slot.gen = 0;
+                    }
+                    self.rewire();
+                }
+            }
+            Cmd::RemoveInput(id) => {
+                let Some(mut slot) = self.inputs.remove(&id) else { return };
+                lk(&self.shared.inputs).retain(|(i, _)| *i != id);
+                let main = self.main_key();
+                if let Some(Slot::Open(m)) = self.devices.get_mut(&main) {
+                    m.send(AudioCmd::RemoveInput(id));
+                }
+                if let Some(stream) = slot.stream.take() {
+                    self.close_input(stream);
+                }
+            }
+            Cmd::WantProgram => {
+                self.want_program = true;
+                // A tap built before anyone asked was not announced.
+                if let Some(rate) = lk(&self.shared.tap).as_ref().map(|t| t.1) {
+                    self.emit(EngineEvent::ProgramTapReady { rate });
+                }
+                self.rewire();
+            }
             Cmd::Quit => {}
             Cmd::Panic => panic!("injected test panic"),
         }
@@ -1037,8 +1366,8 @@ impl Worker {
             Err(_) => Some("could not play this file".to_string()),
         };
         if let Some(reason) = failure {
-            tracing::warn!(path = %req.path, %reason, "play failed");
-            self.emit(EngineEvent::PlayFailed { path: req.path, reason });
+            tracing::warn!(path = %req.path, %reason, cue = is_cue(id), "play failed");
+            self.emit_for(id, EngineEvent::PlayFailed { path: req.path, reason });
         }
     }
 
@@ -1094,7 +1423,10 @@ impl Worker {
             fade_in_frames: ms_to_frames(req.fade_in_ms, rate),
             fade_out_frames: ms_to_frames(req.fade_out_ms, rate),
         };
-        let voice = MixVoice::new(id, source, params, rate);
+        let mut voice = MixVoice::new(id, source, params, rate);
+        if req.to_program && !is_cue(id) {
+            voice.program = Smoothed::new(sane_volume(req.program_gain), rate);
+        }
         let mirror = voice.mirror();
         dev.send(AudioCmd::Add(voice));
         dev.in_flight += 1;
@@ -1112,8 +1444,27 @@ impl Worker {
             seq,
             announced: false,
             faded_at: None,
+            req: req.clone(),
         });
+        if !is_cue(id) && req.cue.is_some() {
+            self.start_cue(id, req);
+        }
         Ok(()) // VoiceStarted follows once the callback adopts the voice (see `announce`)
+    }
+
+    /// Plays the cue copy of voice `id` (its request carries the route): pre-fader, no Program.
+    fn start_cue(&mut self, id: u64, req: &PlayRequest) {
+        let Some(route) = req.cue.clone() else { return };
+        let copy = PlayRequest {
+            device_name: Some(route.device),
+            output_channels: route.channels,
+            volume: 1.0,
+            to_program: false,
+            program_gain: 0.0,
+            cue: None,
+            ..req.clone()
+        };
+        self.try_play(id | CUE_BIT, copy);
     }
 
     /// The open is outstanding (or stuck) for this device.
@@ -1161,7 +1512,7 @@ impl Worker {
         let busy = self.jobs.values().map(|j| &j.kind).chain(self.abandoned.values()).any(|k| matches!(k, JobKind::List));
         if !busy {
             let f = self.factory.clone();
-            self.spawn_job(JobKind::List, move |_| JobMsg::Listed(f.list()));
+            self.spawn_job(JobKind::List, move |_| JobMsg::Listed(f.list(), f.list_inputs()));
         }
     }
 
@@ -1176,8 +1527,10 @@ impl Worker {
             // A call we gave up on came back at last: its device may be tried again.
             if let Some(kind) = self.abandoned.remove(&id) {
                 tracing::warn!(?kind, "a stuck audio call returned");
-                if let (JobKind::Open(key), JobMsg::Opened(Ok(dev))) = (kind, msg) {
-                    self.close_device(key, dev);
+                match (kind, msg) {
+                    (JobKind::Open(key), JobMsg::Opened(Ok(dev))) => self.close_device(key, dev),
+                    (_, JobMsg::InputOpened(_, _, Ok(stream), _)) => self.close_input(stream),
+                    _ => {}
                 }
             }
             return;
@@ -1185,7 +1538,9 @@ impl Worker {
         match (job.kind, msg) {
             (JobKind::Open(key), JobMsg::Opened(res)) => self.opened(key, res),
             (JobKind::Open(key), _) => self.opened(key, Err("cannot open output device".into())),
-            (JobKind::List, JobMsg::Listed(list)) => self.listed(list),
+            (JobKind::List, JobMsg::Listed(list, inputs)) => self.listed(list, inputs),
+            (_, JobMsg::InputOpened(input, token, res, reader)) => self.input_opened(input, token, res, reader),
+            (JobKind::OpenInput(input), _) => self.input_failed(input, "cannot open input device"),
             _ => {}
         }
     }
@@ -1196,25 +1551,28 @@ impl Worker {
             _ => Vec::new(),
         };
         match res {
-            Ok(dev) => {
+            Ok(mut dev) => {
                 tracing::info!(device = %key, actual = %dev.sink.name(), rate = dev.rate, channels = dev.sink.channels(), "output device open");
                 lock(&self.shared).levels.push(dev.levels.clone());
+                dev.serial = self.next_serial;
+                self.next_serial += 1;
                 self.devices.insert(key, Slot::Open(dev));
                 self.retain_rates();
+                self.rewire();
                 for (id, req) in plays {
                     self.try_play(id, req);
                 }
             }
             Err(reason) => {
                 tracing::error!(device = %key, %reason, "cannot open output device");
-                for (_, req) in plays {
-                    self.emit(EngineEvent::PlayFailed { path: req.path, reason: reason.clone() });
+                for (id, req) in plays {
+                    self.emit_for(id, EngineEvent::PlayFailed { path: req.path, reason: reason.clone() });
                 }
             }
         }
     }
 
-    fn listed(&mut self, raw: Vec<DeviceInfo>) {
+    fn listed(&mut self, raw: Vec<DeviceInfo>, raw_inputs: Vec<DeviceInfo>) {
         let list = number_devices(raw);
         let empty = list.is_empty();
         let changed = {
@@ -1222,6 +1580,13 @@ impl Worker {
             let changed = *cur != list;
             *cur = list;
             changed
+        };
+        let inputs = number_devices(raw_inputs);
+        let changed = {
+            let mut cur = lk(&self.shared.input_devices);
+            let changed_in = *cur != inputs;
+            *cur = inputs;
+            changed || changed_in
         };
         if changed && self.listed {
             self.emit(EngineEvent::DevicesChanged);
@@ -1232,6 +1597,162 @@ impl Worker {
         }
         self.listed = true;
         self.retry_fallbacks();
+        // "No signal" inputs reconnect on a refresh (not those still opening).
+        let opening: Vec<u64> = self.jobs.values().filter_map(|j| if let JobKind::OpenInput(id) = j.kind { Some(id) } else { None }).collect();
+        for (id, slot) in self.inputs.iter_mut() {
+            if slot.stream.is_none() && !slot.ctl.ok() && !opening.contains(id) {
+                slot.gen = 0;
+            }
+        }
+        self.rewire();
+    }
+
+    /// Wires Program to the main device (the one plays without a device go to): builds its bus
+    /// when it has none (a new tap, `ProgramTapReady`), demotes a previous main, connects every
+    /// other open device's sends through a drift ring, and (re)opens inputs not wired to the
+    /// current bus. Opens the main device when inputs or a tap need it.
+    fn rewire(&mut self) {
+        let main = self.main_key();
+        for (key, slot) in self.devices.iter_mut() {
+            if let Slot::Open(d) = slot {
+                if d.has_bus && *key != main {
+                    d.send(AudioCmd::SetBus(None));
+                    (d.has_bus, d.wired) = (false, 0);
+                }
+            }
+        }
+        let mut new_tap = None;
+        let main_rate = match self.devices.get_mut(&main) {
+            Some(Slot::Open(m)) => {
+                if !m.has_bus {
+                    self.bus_gen += 1;
+                    let (bus, tap) = ProgramBus::new(m.rate, self.program.clone());
+                    m.send(AudioCmd::SetSend(None));
+                    m.send(AudioCmd::SetBus(Some(bus)));
+                    (m.has_bus, m.wired) = (true, self.bus_gen);
+                    *lk(&self.shared.tap) = Some((tap, m.rate));
+                    new_tap = Some(m.rate);
+                }
+                m.rate
+            }
+            Some(Slot::Opening(_)) => return,
+            None => {
+                if self.want_program || !self.inputs.is_empty() {
+                    if let Err(reason) = self.start_open(&main) {
+                        tracing::warn!(device = %main, %reason, "cannot open the main device for Program");
+                    }
+                }
+                return;
+            }
+        };
+        // Announced only once someone asked for a tap (`program_tap`), so other listeners see no noise.
+        if let Some(rate) = new_tap.filter(|_| self.want_program) {
+            self.emit(EngineEvent::ProgramTapReady { rate });
+        }
+        let gen = self.bus_gen;
+        let mut remotes = Vec::new();
+        for (key, slot) in self.devices.iter_mut() {
+            if let Slot::Open(d) = slot {
+                if *key != main && d.wired != gen {
+                    let (w, mut reader) = drift_ring(RING_FRAMES);
+                    reader.set_rates(d.rate, main_rate, DRIFT_TARGET_S);
+                    d.send(AudioCmd::SetSend(Some(w)));
+                    d.wired = gen;
+                    remotes.push(Remote { serial: d.serial, reader });
+                }
+            }
+        }
+        if let Some(Slot::Open(m)) = self.devices.get_mut(&main) {
+            for r in remotes {
+                m.send(AudioCmd::AddRemote(r));
+            }
+        }
+        let stale: Vec<u64> = self.inputs.iter().filter(|(_, s)| s.gen != gen).map(|(id, _)| *id).collect();
+        for id in stale {
+            self.wire_input(id, main_rate);
+        }
+    }
+
+    /// (Re)opens an input's capture stream on a helper thread, with a fresh ring to the main bus.
+    fn wire_input(&mut self, id: u64, main_rate: u32) {
+        let main = self.main_key();
+        if let Some(Slot::Open(m)) = self.devices.get_mut(&main) {
+            m.send(AudioCmd::RemoveInput(id));
+        }
+        let (gen, token) = (self.bus_gen, self.input_token + 1);
+        self.input_token = token;
+        let Some(slot) = self.inputs.get_mut(&id) else { return };
+        (slot.gen, slot.token) = (gen, token);
+        let old = slot.stream.take();
+        let (name, (a, b)) = (slot.cfg.device_name.clone(), slot.cfg.channels);
+        if let Some(stream) = old {
+            self.close_input(stream);
+        }
+        let (mut w, mut reader) = drift_ring(RING_FRAMES);
+        reader.set_rates(main_rate, main_rate, DRIFT_TARGET_S); // the input's rate is set once open
+        let capture: CaptureFn = Box::new(move |data: &[f32], ch: usize| {
+            if ch == 0 {
+                return;
+            }
+            for frame in data.chunks_exact(ch) {
+                let l = frame.get(a as usize).copied().unwrap_or(0.0);
+                let r = b.map_or(l, |b| frame.get(b as usize).copied().unwrap_or(0.0));
+                w.push_frame(l, r);
+            }
+        });
+        let f = self.factory.clone();
+        let job = move |_: &dyn Fn()| JobMsg::InputOpened(id, token, f.open_input(&name, capture).map_err(|e| e.to_string()), reader);
+        if !self.spawn_job(JobKind::OpenInput(id), job) {
+            self.input_failed(id, "cannot start an audio thread");
+        }
+    }
+
+    fn input_opened(&mut self, id: u64, token: u64, res: Result<Box<dyn InputStream>, String>, mut reader: super::drift::DriftReader) {
+        let current = self.inputs.get(&id).is_some_and(|s| s.token == token && s.gen == self.bus_gen);
+        let stream = match res {
+            Ok(stream) => stream,
+            Err(reason) => {
+                if current {
+                    self.input_failed(id, &reason);
+                }
+                return;
+            }
+        };
+        let main = self.main_key();
+        let main_dev = match self.devices.get_mut(&main) {
+            Some(Slot::Open(m)) if m.has_bus && current => m,
+            _ => return self.close_input(stream), // superseded meanwhile
+        };
+        let Some(slot) = self.inputs.get_mut(&id) else { return };
+        reader.set_rates(stream.sample_rate(), main_dev.rate, DRIFT_TARGET_S);
+        tracing::info!(input = id, device = %slot.cfg.device_name, rate = stream.sample_rate(), channels = stream.channels(), "input device open");
+        main_dev.send(AudioCmd::AddInput(InputBus::new(id, reader, slot.ctl.clone(), main_dev.rate)));
+        slot.stream = Some(stream);
+        slot.ctl.set_ok(true);
+        self.emit(EngineEvent::InputStatus { id, ok: true });
+    }
+
+    /// The input shows "No signal" until a refresh (or a new device choice) reopens it.
+    fn input_failed(&mut self, id: u64, reason: &str) {
+        let Some(slot) = self.inputs.get_mut(&id) else { return };
+        tracing::warn!(input = id, device = %slot.cfg.device_name, %reason, "input device unavailable");
+        slot.ctl.set_ok(false);
+        let stream = slot.stream.take();
+        let main = self.main_key();
+        if let Some(Slot::Open(m)) = self.devices.get_mut(&main) {
+            m.send(AudioCmd::RemoveInput(id));
+        }
+        if let Some(stream) = stream {
+            self.close_input(stream);
+        }
+        self.emit(EngineEvent::InputStatus { id, ok: false });
+    }
+
+    fn close_input(&mut self, stream: Box<dyn InputStream>) {
+        self.spawn_job(JobKind::CloseInput, move |_| {
+            drop(stream);
+            JobMsg::Closed
+        });
     }
 
     /// Closes fallback streams that carry no voices while the device they stand in for is listed;
@@ -1264,6 +1785,12 @@ impl Worker {
     /// Closes the stream on a helper thread: the render closure and its voices drop there.
     fn close_device(&mut self, key: String, dev: Device) {
         lock(&self.shared).levels.retain(|l| !Arc::ptr_eq(l, &dev.levels));
+        if !dev.has_bus {
+            let main = self.main_key();
+            if let Some(Slot::Open(m)) = self.devices.get_mut(&main) {
+                m.send(AudioCmd::RemoveRemote(dev.serial));
+            }
+        }
         self.spawn_job(JobKind::Close(key), move |_| {
             drop(dev);
             JobMsg::Closed
@@ -1278,11 +1805,12 @@ impl Worker {
         tracing::error!(device = %shown, stalled, "output device gone; closing it");
         let reason = if stalled { NOT_RESPONDING } else { DEVICE_LOST };
         for mut e in self.take_where(|e| e.device == key) {
+            let id = e.id;
             if e.announced {
                 e.faded_at = Some(e.faded_at.unwrap_or_else(|| e.position_s())); // never `ended`
-                self.emit(e.finished_event());
+                self.emit_for(id, e.finished_event());
             } else {
-                self.emit(EngineEvent::PlayFailed { path: e.path, reason: reason.into() });
+                self.emit_for(id, EngineEvent::PlayFailed { path: e.path, reason: reason.into() });
             }
         }
         self.close_device(key.to_string(), dev);
@@ -1290,33 +1818,38 @@ impl Worker {
             self.emit(EngineEvent::EngineError(format!("output device {shown} stopped responding")));
         }
         self.spawn_list(); // DevicesChanged follows if it is gone from the list
+        self.rewire();
     }
 
     /// Plays still waiting for their device to open; `None` drops them all.
     fn drop_queued(&mut self, path: Option<&str>) {
+        self.drop_queued_where(|_, r| path.is_none_or(|p| p == r.path));
+    }
+
+    fn drop_queued_where(&mut self, pred: impl Fn(u64, &PlayRequest) -> bool) {
         let mut gone = Vec::new();
         for slot in self.devices.values_mut() {
             if let Slot::Opening(plays) = slot {
-                plays.retain(|(_, r)| {
-                    let keep = path.is_some_and(|p| p != r.path);
+                plays.retain(|(id, r)| {
+                    let keep = !pred(*id, r);
                     if !keep {
-                        gone.push(r.path.clone());
+                        gone.push((*id, r.path.clone()));
                     }
                     keep
                 });
             }
         }
-        for path in gone {
-            self.emit(EngineEvent::PlayFailed { path, reason: STOPPED_BEFORE_START.into() });
+        for (id, path) in gone {
+            self.emit_for(id, EngineEvent::PlayFailed { path, reason: STOPPED_BEFORE_START.into() });
         }
     }
 
     /// Applies a fader, loop, filter or seek change to plays of `path` still queued behind a
     /// device open, so the voice starts the way the caller last set it.
-    fn patch_queued(&mut self, path: &str, change: impl Fn(&mut PlayRequest)) {
+    fn patch_queued(&mut self, path: &str, change: impl Fn(u64, &mut PlayRequest)) {
         for slot in self.devices.values_mut() {
             if let Slot::Opening(plays) = slot {
-                plays.iter_mut().filter(|(_, r)| r.path == path).for_each(|(_, r)| change(r));
+                plays.iter_mut().filter(|(_, r)| r.path == path).for_each(|(id, r)| change(*id, r));
             }
         }
     }
@@ -1349,10 +1882,11 @@ impl Worker {
             if let Some(Slot::Open(d)) = self.devices.get_mut(&e.device) {
                 d.send(AudioCmd::Remove(e.id));
             }
+            let id = e.id;
             if e.announced {
-                self.emit(e.finished_event());
+                self.emit_for(id, e.finished_event());
             } else {
-                self.emit(EngineEvent::PlayFailed { path: e.path, reason: STOPPED_BEFORE_START.into() });
+                self.emit_for(id, EngineEvent::PlayFailed { path: e.path, reason: STOPPED_BEFORE_START.into() });
             }
         }
     }
@@ -1373,7 +1907,9 @@ impl Worker {
         for e in t.voices.iter_mut().filter(|e| !e.announced) {
             if adopted.get(e.device.as_str()).is_some_and(|n| *n >= e.seq) {
                 e.announced = true;
-                started.push(EngineEvent::VoiceStarted { voice: e.id, path: e.path.clone(), duration_s: e.duration_s });
+                if !is_cue(e.id) {
+                    started.push(EngineEvent::VoiceStarted { voice: e.id, path: e.path.clone(), duration_s: e.duration_s });
+                }
             }
         }
         drop(t);
@@ -1391,10 +1927,13 @@ impl Worker {
             self.emit(EngineEvent::Wedged);
             if let JobKind::Open(key) = &job.kind {
                 if let Some(Slot::Opening(plays)) = self.devices.remove(key) {
-                    for (_, req) in plays {
-                        self.emit(EngineEvent::PlayFailed { path: req.path, reason: NOT_RESPONDING.into() });
+                    for (id, req) in plays {
+                        self.emit_for(id, EngineEvent::PlayFailed { path: req.path, reason: NOT_RESPONDING.into() });
                     }
                 }
+            }
+            if let JobKind::OpenInput(input) = &job.kind {
+                self.input_failed(*input, NOT_RESPONDING);
             }
             self.abandoned.insert(id, job.kind);
         }
@@ -1417,6 +1956,10 @@ impl Worker {
         }
         for (key, stalled) in gone {
             self.kill(&key, stalled);
+        }
+        let lost: Vec<u64> = self.inputs.iter().filter(|(_, s)| s.stream.as_ref().is_some_and(|x| x.failed())).map(|(id, _)| *id).collect();
+        for id in lost {
+            self.input_failed(id, "input device lost");
         }
         self.announce();
         if !self.shared.reaper_paused.load(SeqCst) {

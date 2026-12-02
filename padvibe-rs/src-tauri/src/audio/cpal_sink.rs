@@ -15,7 +15,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfig};
 use crossbeam_channel::{bounded, Receiver, Sender};
 
-use super::sink::{DeviceInfo, OutputSink, RenderFn, SinkError, SinkFactory};
+use super::sink::{CaptureFn, DeviceInfo, InputStream, OutputSink, RenderFn, SinkError, SinkFactory};
 
 /// Frames rendered per pass for integer devices (the callback converts from this f32 scratch).
 const SCRATCH_FRAMES: usize = 4096;
@@ -30,6 +30,10 @@ fn device_name(d: &cpal::Device) -> String {
 
 fn find_output(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
     host.output_devices().ok()?.find(|d| device_name(d) == name)
+}
+
+fn find_input(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
+    host.input_devices().ok()?.find(|d| device_name(d) == name)
 }
 
 impl SinkFactory for CpalSinkFactory {
@@ -81,6 +85,112 @@ impl SinkFactory for CpalSinkFactory {
             .map_err(|e| SinkError::Open(format!("cannot start a stream thread: {e}")))?;
         let (rate, ch) = ready_rx.recv().map_err(|_| SinkError::Open("stream thread ended".into()))??;
         Ok(Box::new(CpalSink { name: name.into(), rate, channels: ch, failed, close: Some(close_tx), done: done_rx }))
+    }
+
+    fn list_inputs(&self) -> Vec<DeviceInfo> {
+        let host = cpal::default_host();
+        let default = host.default_input_device().map(|d| device_name(&d));
+        let Ok(devices) = host.input_devices() else {
+            return Vec::new();
+        };
+        devices
+            .map(|d| {
+                let name = device_name(&d);
+                let channels = d
+                    .supported_input_configs()
+                    .ok()
+                    .and_then(|c| c.map(|c| c.channels()).max())
+                    .or_else(|| d.default_input_config().ok().map(|c| c.channels()))
+                    .unwrap_or(2);
+                DeviceInfo { id: 0, is_default: default.as_ref() == Some(&name), name, host_api: host.id().name().into(), channels }
+            })
+            .collect()
+    }
+
+    /// Same thread model as `open`: the stream lives on its own thread; dropping it waits for the close.
+    fn open_input(&self, name: &str, capture: CaptureFn) -> Result<Box<dyn InputStream>, SinkError> {
+        let (ready_tx, ready_rx) = bounded(1);
+        let (close_tx, close_rx) = bounded::<()>(0);
+        let (done_tx, done_rx) = bounded::<()>(0);
+        let failed = Arc::new(AtomicBool::new(false));
+        let (n, lost) = (name.to_string(), failed.clone());
+        thread::Builder::new()
+            .name(format!("padvibe-input-{name}"))
+            .spawn(move || {
+                let _done = done_tx;
+                match start_input(&n, capture, lost) {
+                    Ok((stream, rate, ch)) => {
+                        let _ = ready_tx.send(Ok((rate, ch)));
+                        let _ = close_rx.recv();
+                        drop(stream);
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|e| SinkError::Open(format!("cannot start a stream thread: {e}")))?;
+        let (rate, ch) = ready_rx.recv().map_err(|_| SinkError::Open("stream thread ended".into()))??;
+        Ok(Box::new(CpalSink { name: name.into(), rate, channels: ch, failed, close: Some(close_tx), done: done_rx }))
+    }
+}
+
+/// The device's widest config at its default rate (a Dante receiver exposes all its channels),
+/// else its default.
+fn start_input(name: &str, mut capture: CaptureFn, lost: Arc<AtomicBool>) -> Result<(cpal::Stream, u32, u16), SinkError> {
+    let host = cpal::default_host();
+    let device = find_input(&host, name).ok_or_else(|| SinkError::NotFound(name.into()))?;
+    let default = device.default_input_config().map_err(|e| SinkError::Open(e.to_string()))?;
+    let rate = default.sample_rate();
+    let widest = device
+        .supported_input_configs()
+        .ok()
+        .and_then(|all| all.filter(|c| c.sample_format() == default.sample_format() && c.contains_rate(rate)).max_by_key(|c| c.channels()));
+    let supported = widest.map(|c| c.with_sample_rate(rate)).unwrap_or(default);
+    let config = StreamConfig { channels: supported.channels(), sample_rate: supported.sample_rate(), buffer_size: BufferSize::Default };
+    let on_error = move |e: cpal::Error| {
+        if matches!(e.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated) {
+            lost.store(true, Relaxed);
+        }
+    };
+    let ch = config.channels as usize;
+    let mut scratch = vec![0.0f32; SCRATCH_FRAMES * ch]; // owned by the callback; never resized
+    let built = match supported.sample_format() {
+        SampleFormat::F32 => device.build_input_stream(config, move |data: &[f32], _: &_| capture(data, ch), on_error, None),
+        SampleFormat::I16 => device.build_input_stream(
+            config,
+            move |data: &[i16], _: &_| capture_converted(&mut capture, &mut scratch, data, ch, |s| s as f32 / 32768.0),
+            on_error,
+            None,
+        ),
+        SampleFormat::I32 => device.build_input_stream(
+            config,
+            move |data: &[i32], _: &_| capture_converted(&mut capture, &mut scratch, data, ch, |s| s as f32 / 2_147_483_648.0),
+            on_error,
+            None,
+        ),
+        SampleFormat::U16 => device.build_input_stream(
+            config,
+            move |data: &[u16], _: &_| capture_converted(&mut capture, &mut scratch, data, ch, |s| (s as f32 - 32768.0) / 32768.0),
+            on_error,
+            None,
+        ),
+        other => return Err(SinkError::Open(format!("unsupported sample format {other}"))),
+    };
+    let stream = built.map_err(|e| SinkError::Open(e.to_string()))?;
+    stream.play().map_err(|e| SinkError::Open(e.to_string()))?;
+    Ok((stream, config.sample_rate, config.channels))
+}
+
+/// Converts into the f32 scratch in whole-frame passes and hands each pass on. No allocation.
+fn capture_converted<T: Copy>(capture: &mut CaptureFn, scratch: &mut [f32], data: &[T], ch: usize, convert: impl Fn(T) -> f32) {
+    let pass = scratch.len() / ch.max(1) * ch.max(1);
+    for chunk in data.chunks(pass.max(1)) {
+        let block = &mut scratch[..chunk.len()];
+        for (o, s) in block.iter_mut().zip(chunk) {
+            *o = convert(*s);
+        }
+        capture(block, ch);
     }
 }
 
@@ -162,6 +272,18 @@ impl Drop for CpalSink {
     fn drop(&mut self) {
         drop(self.close.take());
         let _ = self.done.recv();
+    }
+}
+
+impl InputStream for CpalSink {
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn failed(&self) -> bool {
+        self.failed.load(Relaxed)
     }
 }
 

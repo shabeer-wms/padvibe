@@ -115,6 +115,9 @@ pub struct MixVoice {
     pub source: Box<dyn Source>,
     /// Voice gain; set `set_target` to change it smoothly.
     pub volume: Smoothed,
+    /// Program send gain (independent of `volume`, after the fades); 0 when not sent. Starts at 0:
+    /// replace it with `Smoothed::new(gain, rate)` before the voice plays.
+    pub program: Smoothed,
     pub looping: bool,
     pub out_channels: Option<Vec<u32>>,
     /// One biquad per source channel (each needs its own state); allocated at construction.
@@ -153,6 +156,7 @@ impl MixVoice {
         MixVoice {
             source,
             volume: Smoothed::new(params.volume, sample_rate),
+            program: Smoothed::new(0.0, sample_rate),
             looping: params.looping,
             out_channels: params.out_channels,
             filters: vec![filter; ch],
@@ -278,9 +282,12 @@ impl MixVoice {
         got
     }
 
-    fn mix_into(&mut self, out: &mut [f32], out_ch: usize, frames: usize) {
+    /// Adds the voice into `out` and, when given and the send is open, its first two channels
+    /// (mono on both) times the send gain into `program` (stereo, same frame count).
+    fn mix_into(&mut self, out: &mut [f32], out_ch: usize, frames: usize, program: Option<&mut [f32]>) {
         let ch = self.filters.len();
         let filtered = !self.filters[0].is_none();
+        let mut program = program.filter(|_| !(self.program.settled() && self.program.value() == 0.0));
         let mut done = 0;
         while done < frames {
             let n = SCRATCH_FRAMES.min(frames - done);
@@ -296,10 +303,20 @@ impl MixVoice {
                 }
                 let env = self.envelope(base + f, end);
                 let gain = self.volume.next() * env; // the one place voice gain is applied
+                let send = self.program.next() * env;
                 let frame = &mut self.scratch[f * ch..(f + 1) * ch];
-                for (x, flt) in frame.iter_mut().zip(self.filters.iter_mut()) {
+                let p = program.as_deref_mut().map(|p| &mut p[(done + f) * 2..(done + f) * 2 + 2]);
+                let mut sends = [0.0f32; 2];
+                for (c, (x, flt)) in frame.iter_mut().zip(self.filters.iter_mut()).enumerate() {
                     let s = if filtered { flt.process(*x) } else { *x };
+                    if c < 2 {
+                        sends[c] = s * send;
+                    }
                     *x = s * gain;
+                }
+                if let Some(p) = p {
+                    p[0] += sends[0];
+                    p[1] += if ch == 1 { sends[0] } else { sends[1] };
                 }
                 let o = (done + f) * out_ch;
                 route_into(frame, &mut out[o..o + out_ch], self.out_channels.as_deref());
@@ -363,18 +380,35 @@ pub fn mix_block(voices: &mut [MixVoice], master_volume: f32, out: &mut [f32], o
 /// master gain and one `tanh` limiter on the summed bus, and measures channels 0 and 1.
 /// Finished voices add silence. The master smoother lives with the device bus.
 pub fn mix_block_smoothed(voices: &mut [MixVoice], master: &mut Smoothed, out: &mut [f32], out_channels: usize) -> BlockLevels {
+    mix_voices(voices, out, out_channels, None);
+    finish_bus(master, out, out_channels)
+}
+
+/// Zeroes `out` (and `program`, stereo with the same frame count) and sums every live voice into
+/// them; finished voices add silence. No gain stage or limiter yet (`finish_bus`).
+pub fn mix_voices(voices: &mut [MixVoice], out: &mut [f32], out_channels: usize, mut program: Option<&mut [f32]>) {
     out.fill(0.0);
+    if let Some(p) = program.as_deref_mut() {
+        p.fill(0.0);
+    }
     if out_channels == 0 {
-        return BlockLevels::default();
+        return;
     }
     let frames = out.len() / out_channels;
     for v in voices.iter_mut() {
         if !v.finished {
-            v.mix_into(out, out_channels, frames);
+            v.mix_into(out, out_channels, frames, program.as_deref_mut());
         }
         v.publish();
     }
+}
 
+/// The device bus's smoothed master gain and `tanh` limiter; levels of channels 0 and 1.
+pub fn finish_bus(master: &mut Smoothed, out: &mut [f32], out_channels: usize) -> BlockLevels {
+    if out_channels == 0 {
+        return BlockLevels::default();
+    }
+    let frames = out.len() / out_channels;
     let (mut peak, mut sq) = ([0.0f32; 2], [0.0f32; 2]);
     for frame in out.chunks_exact_mut(out_channels) {
         let g = master.next(); // settled: just the constant

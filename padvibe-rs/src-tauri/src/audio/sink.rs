@@ -16,6 +16,9 @@ pub struct DeviceInfo {
 /// The audio callback: fills one interleaved block at the device's rate and channel count.
 pub type RenderFn = Box<dyn FnMut(&mut [f32]) + Send>;
 
+/// The input callback: one interleaved block of captured frames and the device's channel count.
+pub type CaptureFn = Box<dyn FnMut(&[f32], usize) + Send>;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SinkError {
     NotFound(String),
@@ -43,6 +46,24 @@ pub trait SinkFactory: Send + Sync {
     fn open(&self, name: &str, buffer_frames: u32, channels: Option<u16>, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError>;
     /// Drops and recreates the host's view of the devices (recovery after repeated open failures).
     fn rebuild(&self) {}
+    /// Input (capture) devices, raw.
+    fn list_inputs(&self) -> Vec<DeviceInfo> {
+        Vec::new()
+    }
+    /// Opens and starts a capture stream on all of the device's channels at its default rate,
+    /// calling `capture` for every block. Dropping the stream closes it.
+    fn open_input(&self, name: &str, _capture: CaptureFn) -> Result<Box<dyn InputStream>, SinkError> {
+        Err(SinkError::NotFound(name.into()))
+    }
+}
+
+pub trait InputStream: Send {
+    fn sample_rate(&self) -> u32;
+    fn channels(&self) -> u16;
+    /// The device went away; the engine then closes the stream and shows "No signal".
+    fn failed(&self) -> bool {
+        false
+    }
 }
 
 pub trait OutputSink: Send {
@@ -62,11 +83,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Test double with no hardware: `pump` runs a device's render closure like its audio callback.
+/// Open capture streams: (device, callback, channels, serial, lost flag).
+type OpenInputs = Arc<Mutex<Vec<(String, CaptureFn, usize, u64, Arc<AtomicBool>)>>>;
+
+/// Test double with no hardware: `pump` runs a device's render closure like its audio callback,
+/// `pump_input` runs every capture callback open on an input device.
 pub struct NullSinkFactory {
     /// (name, sample rate, channels); the first is the default.
     devices: Vec<(String, u32, u16)>,
+    inputs: Vec<(String, u32, u16)>,
     open: OpenStreams,
+    open_inputs: OpenInputs,
     fail_next: AtomicBool,
     serial: AtomicU64,
 }
@@ -82,9 +109,43 @@ impl NullSinkFactory {
     pub fn new(devices: &[(&str, u32, u16)]) -> Self {
         NullSinkFactory {
             devices: devices.iter().map(|(n, r, c)| (n.to_string(), *r, *c)).collect(),
+            inputs: Vec::new(),
             open: Default::default(),
+            open_inputs: Default::default(),
             fail_next: AtomicBool::new(false),
             serial: AtomicU64::new(0),
+        }
+    }
+
+    /// Adds input devices: (name, sample rate, channels).
+    pub fn with_inputs(mut self, inputs: &[(&str, u32, u16)]) -> Self {
+        self.inputs = inputs.iter().map(|(n, r, c)| (n.to_string(), *r, *c)).collect();
+        self
+    }
+
+    /// Runs every capture callback open on `device` with `frames` (interleaved, the device's
+    /// channel count). Returns how many ran.
+    pub fn pump_input(&self, device: &str, frames: &[f32]) -> usize {
+        let mut open = lock(&self.open_inputs);
+        let mut n = 0;
+        for (name, capture, ch, _, _) in open.iter_mut() {
+            if name == device {
+                capture(frames, *ch);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Capture streams open on `device`.
+    pub fn inputs_open(&self, device: &str) -> usize {
+        lock(&self.open_inputs).iter().filter(|e| e.0 == device).count()
+    }
+
+    /// Marks every capture stream on `device` as lost (unplugged).
+    pub fn lose_input(&self, device: &str) {
+        for e in lock(&self.open_inputs).iter().filter(|e| e.0 == device) {
+            e.4.store(true, Ordering::SeqCst);
         }
     }
 
@@ -133,6 +194,51 @@ impl SinkFactory for NullSinkFactory {
         let serial = self.serial.fetch_add(1, Ordering::SeqCst);
         lock(&self.open).insert(name.to_string(), (Arc::new(Mutex::new(render)), channels as usize, serial));
         Ok(Box::new(NullSink { name: name.to_string(), rate: *rate, channels, serial, open: self.open.clone() }))
+    }
+
+    fn list_inputs(&self) -> Vec<DeviceInfo> {
+        self.inputs
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _, ch))| DeviceInfo { id: i as i64, name: name.clone(), host_api: "Null".into(), channels: *ch, is_default: i == 0 })
+            .collect()
+    }
+
+    fn open_input(&self, name: &str, capture: CaptureFn) -> Result<Box<dyn InputStream>, SinkError> {
+        let (_, rate, ch) = self.inputs.iter().find(|d| d.0 == name).ok_or_else(|| SinkError::NotFound(name.into()))?;
+        let serial = self.serial.fetch_add(1, Ordering::SeqCst);
+        let lost = Arc::new(AtomicBool::new(false));
+        lock(&self.open_inputs).push((name.to_string(), capture, *ch as usize, serial, lost.clone()));
+        Ok(Box::new(NullInput { rate: *rate, channels: *ch, serial, lost, open: self.open_inputs.clone() }))
+    }
+}
+
+struct NullInput {
+    rate: u32,
+    channels: u16,
+    serial: u64,
+    lost: Arc<AtomicBool>,
+    open: OpenInputs,
+}
+
+impl InputStream for NullInput {
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn failed(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for NullInput {
+    fn drop(&mut self) {
+        let mut open = lock(&self.open);
+        let gone = open.iter().position(|e| e.3 == self.serial).map(|i| open.swap_remove(i));
+        drop(open);
+        drop(gone); // the capture closure drops outside the lock
     }
 }
 
