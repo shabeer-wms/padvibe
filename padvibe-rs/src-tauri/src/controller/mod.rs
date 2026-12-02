@@ -45,6 +45,9 @@ pub use settings::stored_buffer_frames;
 
 /// A start the engine has not confirmed by then is cancelled.
 const STARTING_EXPIRY: Duration = Duration::from_secs(2);
+/// Extra time a start gets while the engine decodes its file (`Decoding`); only a decode stuck
+/// this long is cancelled as slow.
+const DECODE_GRACE: Duration = Duration::from_secs(30);
 /// Plays are ignored this long after a tab switch.
 const SWITCH_GUARD: Duration = Duration::from_millis(100);
 /// At most one volume save per pad in this window (MIDI sends ~100 changes a second).
@@ -115,6 +118,7 @@ pub type CtlResult<T = ()> = Result<T, CtlError>;
 enum Phase {
     #[default]
     Stopped,
+    /// `since`: when the 2 s confirmation window opened (pushed on by `Decoding`).
     Starting { voice: u64, since: Instant },
     Playing { voice: u64 },
     Paused,

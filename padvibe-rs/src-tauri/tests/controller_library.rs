@@ -266,14 +266,21 @@ fn sanitize_relocates_missing_by_basename_or_clears() {
 }
 
 #[test]
-fn predecode_current_bank_is_a_noop_until_the_engine_has_preload() {
-    // ponytail: the engine has no preload command yet (reported as an engine gap); the call
-    // must stay harmless: nothing plays, nothing is decoded, nothing is emitted as a notice.
+fn preload_decodes_every_bank_in_the_background_without_playing() {
+    let one = 2 * RATE as usize * 4; // a 2 s mono clip
     let mut r = rig();
-    r.assign(0, "a.wav");
-    r.ctl.predecode_current_bank();
-    r.until("settled", |r| r.engine.snapshot().voices.is_empty());
-    assert_eq!(r.engine.cache_bytes(), 0);
+    r.assign(0, "a.wav"); // assigning preloads
+    r.until("a.wav cached", |r| r.engine.cache_bytes() == one);
+    r.ctl.add_bank("Two".into()).unwrap();
+    r.ctl.switch_tab(1).unwrap();
+    r.assign(0, "b.wav");
+    r.until("b.wav cached", |r| r.engine.cache_bytes() == 2 * one);
+    // A file of another bank (dropped from the cache here) comes back on the next preload.
+    r.engine.unload(&r.lib("a.wav").to_string_lossy());
+    r.until("a.wav evicted", |r| r.engine.cache_bytes() == one);
+    r.ctl.preload_all();
+    r.until("a.wav cached again", |r| r.engine.cache_bytes() == 2 * one);
+    assert!(r.engine.snapshot().voices.is_empty(), "preloading plays nothing");
     assert!(r.notices().is_empty());
 }
 

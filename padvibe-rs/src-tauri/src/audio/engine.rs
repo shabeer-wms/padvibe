@@ -10,6 +10,11 @@
 //! the engine thread never waits on a device. Per `play` the engine emits exactly one of
 //! `PlayFailed` or `VoiceStarted`, and `VoiceStarted` only once the device callback has adopted
 //! the voice (it is audible); each `VoiceStarted` is followed by exactly one `VoiceFinished`.
+//!
+//! Decoding never runs on the engine thread: a play of an uncached file waits (`Decoding`) while a
+//! small decode pool loads it, and the engine keeps servicing everything else meanwhile. A long
+//! file starts at once from a stream instead and is cached in the background for its next play.
+//! Plays of different uncached files decode in parallel, so they may start in any order.
 
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -22,8 +27,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
-use super::cache::{AudioCache, Loaded};
-use super::decode::DecodeError;
+use super::cache::{prepare, AudioCache, Loaded, Prepared, StreamInfo};
+use super::decode::{probe_info, DecodeError};
 use super::devices::number_devices;
 use super::drift::{drift_ring, DriftWriter, DRIFT_TARGET_S};
 use super::mixer::{finish_bus, mix_voices, BlockLevels, MixVoice, Smoothed, Source, VoiceMirror, VoiceParams};
@@ -40,6 +45,11 @@ pub const MAX_VOICES: usize = 64;
 const CMD_QUEUE: usize = 1024;
 const CACHE_BUDGET: usize = 600 << 20;
 const STREAM_THRESHOLD: usize = 100 << 20;
+/// Decode threads. One takes only plays, so a preload never delays a press.
+const DECODE_THREADS: usize = 2;
+/// An uncached file longer than this starts from a stream at once rather than waiting for its
+/// decode (bounded latency whatever the length); it is cached in the background meanwhile.
+const STREAM_FIRST_S: f64 = 5.0;
 /// A failed open is retried once after this pause ("hardware not running" is often transient).
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(200);
 /// Frames each cross-device ring (input or other output into Program) holds.
@@ -106,6 +116,11 @@ pub enum EngineEvent {
     /// true when it played to the end of its source, false when it was stopped.
     VoiceFinished { voice: u64, path: String, position_s: f64, ended: bool },
     PlayFailed { path: String, reason: String },
+    /// The play `voice` waits for its file to be decoded off the engine thread; `VoiceStarted` or
+    /// `PlayFailed` follows once it is (or the play is dropped by a stop first).
+    Decoding { voice: u64, path: String },
+    /// The decode `voice` waited for is done and the voice goes to its device now.
+    Decoded { voice: u64, path: String },
     DevicesChanged,
     EngineError(String),
     Wedged,
@@ -187,6 +202,7 @@ enum Cmd {
     SetInput(InputConfig),
     RemoveInput(u64),
     WantProgram,
+    Preload(Vec<String>),
     Quit,
     #[doc(hidden)]
     Panic,
@@ -359,6 +375,8 @@ struct Shared {
     /// The newest Program tap, until `program_tap` takes it.
     tap: Mutex<Option<(Consumer<f32>, u32)>>,
     inputs: Mutex<Vec<(u64, Arc<InputCtl>)>>,
+    /// Test hook: decodes of these paths sleep this long first.
+    slow_decodes: Mutex<HashMap<String, Duration>>,
 }
 
 fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -421,6 +439,16 @@ impl Engine {
         // Shutdown waits up to one deadline for device closes; allow for that plus a slow step.
         let join_timeout = settings.open_deadline * 2;
         let (job_tx, job_rx) = unbounded();
+        let (decode_hi, hi_rx) = unbounded();
+        let (decode_lo, lo_rx) = unbounded();
+        let (done_tx, decoded) = unbounded();
+        for n in 0..DECODE_THREADS {
+            let (hi, lo, done, shared) = (hi_rx.clone(), (n > 0).then(|| lo_rx.clone()), done_tx.clone(), shared.clone());
+            thread::Builder::new()
+                .name("padvibe-decode".into())
+                .spawn(move || decode_worker(hi, lo, done, &shared))
+                .map_err(EngineStartError)?;
+        }
         let mut worker = Worker {
             factory,
             settings,
@@ -442,6 +470,11 @@ impl Engine {
             job_tx,
             job_rx,
             listed: false,
+            decode_hi,
+            decode_lo,
+            decoded,
+            loading: HashMap::new(),
+            waiting: Vec::new(),
         };
         let running = shared.running.clone();
         let thread = thread::Builder::new()
@@ -690,6 +723,18 @@ impl EngineHandle {
     #[doc(hidden)]
     pub fn cache_bytes(&self) -> usize {
         self.inner.shared.cache_bytes.load(SeqCst)
+    }
+
+    /// Decodes these files in the background at low priority (deduplicated; never evicting
+    /// cached audio, so it stops at the cache budget), at the main device's rate when it is open.
+    pub fn preload(&self, paths: Vec<String>) {
+        self.send(Cmd::Preload(paths));
+    }
+
+    /// Test hook: every decode of `path` first sleeps `delay`.
+    #[doc(hidden)]
+    pub fn slow_decode(&self, path: &str, delay: Duration) {
+        lk(&self.inner.shared.slow_decodes).insert(path.into(), delay);
     }
 
     /// Test hook: makes the engine thread panic.
@@ -1096,11 +1141,57 @@ struct Worker {
     job_rx: Receiver<(u64, JobMsg)>,
     /// The first enumeration has come back.
     listed: bool,
+    /// Decode jobs for plays, and for preloads and background caching.
+    decode_hi: Sender<DecodeJob>,
+    decode_lo: Sender<DecodeJob>,
+    decoded: Receiver<DecodeDone>,
+    /// Loads in flight by (path, rate); true when on the play queue.
+    loading: HashMap<(String, u32), bool>,
+    /// Plays waiting for a load, in order: (voice, request, device rate).
+    waiting: Vec<(u64, PlayRequest, u32)>,
+}
+
+/// A load for the decode pool. Rate 0: the file's own rate.
+struct DecodeJob {
+    path: String,
+    rate: u32,
+    /// The current cached decode, when only a resample is missing.
+    base: Option<Arc<super::decode::Decoded>>,
+    /// May push other audio out of the cache (false for a preload).
+    evict: bool,
+}
+
+struct DecodeDone {
+    path: String,
+    rate: u32,
+    evict: bool,
+    result: Result<Prepared, DecodeError>,
+}
+
+/// A decode thread: plays first (`lo` is None for the play-only thread), until the engine goes.
+fn decode_worker(hi: Receiver<DecodeJob>, lo: Option<Receiver<DecodeJob>>, done: Sender<DecodeDone>, shared: &Shared) {
+    loop {
+        let job = match &lo {
+            Some(lo) => crossbeam_channel::select_biased! { recv(hi) -> j => j, recv(lo) -> j => j },
+            None => hi.recv(),
+        };
+        let Ok(DecodeJob { path, rate, base, evict }) = job else { return };
+        let delay = lk(&shared.slow_decodes).get(&path).copied(); // not held while sleeping
+        if let Some(d) = delay {
+            thread::sleep(d);
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| prepare(Path::new(&path), rate, base, STREAM_THRESHOLD)))
+            .unwrap_or_else(|_| Err(DecodeError::Corrupt("decoder panicked".into())));
+        if done.send(DecodeDone { path, rate, evict, result }).is_err() {
+            return;
+        }
+    }
 }
 
 impl Worker {
     fn run(&mut self, rx: Receiver<Cmd>) {
         let jobs = self.job_rx.clone();
+        let decoded = self.decoded.clone();
         self.spawn_list();
         loop {
             let step = catch_unwind(AssertUnwindSafe(|| {
@@ -1111,6 +1202,9 @@ impl Worker {
                     },
                     recv(jobs) -> m => if let Ok((id, msg)) = m {
                         self.job_done(id, msg);
+                    },
+                    recv(decoded) -> m => if let Ok(d) = m {
+                        self.decode_done(d);
                     },
                     default(TICK) => {}
                 }
@@ -1153,6 +1247,9 @@ impl Worker {
                     }
                 }
             }
+        }
+        for (id, req, _) in std::mem::take(&mut self.waiting) {
+            self.emit_for(id, EngineEvent::PlayFailed { path: req.path, reason: ENGINE_STOPPED.into() });
         }
         for e in self.take_where(|e| !e.announced) {
             self.emit_for(e.id, EngineEvent::PlayFailed { path: e.path, reason: ENGINE_STOPPED.into() });
@@ -1244,7 +1341,22 @@ impl Worker {
             Cmd::Unload(path) => {
                 self.drop_queued(Some(&path));
                 self.remove_where(|e| e.path == path);
+                self.loading.retain(|(p, _), _| *p != path); // a load still running is not cached
                 self.cache.evict(Path::new(&path));
+            }
+            Cmd::Preload(paths) => {
+                let rate = match self.devices.get(&self.main_key()) {
+                    Some(Slot::Open(d)) => d.rate,
+                    _ => 0,
+                };
+                for path in paths {
+                    if !self.cache.has_room() {
+                        break;
+                    }
+                    if !self.cache.cached(Path::new(&path), rate) {
+                        self.load(&path, rate, false, false);
+                    }
+                }
             }
             // Plays still waiting for their device take the change too (`patch_queued`).
             Cmd::Seek(path, secs) => {
@@ -1359,7 +1471,12 @@ impl Worker {
     }
 
     fn try_play(&mut self, id: u64, req: PlayRequest) {
-        let played = catch_unwind(AssertUnwindSafe(|| self.play(id, &req)));
+        self.try_start(id, req, None);
+    }
+
+    /// `try_play` with audio a load just finished (used when it is at the device's rate).
+    fn try_start(&mut self, id: u64, req: PlayRequest, ready: Option<Loaded>) {
+        let played = catch_unwind(AssertUnwindSafe(|| self.play(id, &req, ready)));
         let failure = match played {
             Ok(Ok(())) => None,
             Ok(Err(reason)) => Some(reason),
@@ -1371,14 +1488,11 @@ impl Worker {
         }
     }
 
-    /// Starts the voice, or queues the play behind its device's open.
-    fn play(&mut self, id: u64, req: &PlayRequest) -> Result<(), String> {
+    /// Starts the voice, or queues the play behind its device's open or its file's decode.
+    fn play(&mut self, id: u64, req: &PlayRequest, ready: Option<Loaded>) -> Result<(), String> {
         let path = Path::new(&req.path);
-        let failed = |e: DecodeError| {
-            tracing::debug!(path = %req.path, error = %e, "decode failed");
-            decode_reason(&e).to_string()
-        };
-        let loaded = self.cache.get_or_load(path).map_err(failed)?; // fail before opening a device
+        // A cheap check, so a missing file fails before opening a device; decoding comes later.
+        std::fs::metadata(path).map_err(|e| decode_reason(&DecodeError::Io(e)).to_string())?;
         let key = req.device_name.clone().or_else(|| self.selected.clone()).unwrap_or_default();
         let rate = match self.devices.get_mut(&key) {
             Some(Slot::Open(d)) => d.rate,
@@ -1394,12 +1508,23 @@ impl Worker {
                 return Ok(());
             }
         };
-        // Resampled once per path and rate, then shared by every voice (counted in the cache budget).
-        let loaded = match loaded {
-            Loaded::Cached(d) if d.sample_rate != rate => self.cache.get_at_rate(path, rate).map_err(failed)?,
-            other => other,
+        // Decoded and resampled once per path and rate off this thread, then shared by every voice.
+        let ready = ready.filter(|l| matches!(l, Loaded::Stream(_)) || matches!(l, Loaded::Cached(d) if d.sample_rate == rate));
+        let loaded = match ready.or_else(|| self.cache.lookup(path, rate)) {
+            Some(l) => l,
+            None => match self.stream_first(path) {
+                Some(info) => {
+                    self.load(&req.path, rate, true, false); // cached for the next play
+                    Loaded::Stream(info)
+                }
+                None => {
+                    self.load(&req.path, rate, true, true);
+                    self.waiting.push((id, req.clone(), rate));
+                    self.emit_for(id, EngineEvent::Decoding { voice: id, path: req.path.clone() });
+                    return Ok(());
+                }
+            },
         };
-        self.shared.resamples.store(self.cache.resample_count(), SeqCst);
         let Some(Slot::Open(dev)) = self.devices.get_mut(&key) else {
             return Err("output device closed".into());
         };
@@ -1450,6 +1575,59 @@ impl Worker {
             self.start_cue(id, req);
         }
         Ok(()) // VoiceStarted follows once the callback adopts the voice (see `announce`)
+    }
+
+    /// Stream info for an uncached file long enough to start from a stream (headers only).
+    fn stream_first(&self, path: &Path) -> Option<StreamInfo> {
+        let (channels, sample_rate, frames) = match self.cache.peek(path) {
+            Some(d) => (d.channels, d.sample_rate, d.frames),
+            None => match probe_info(path) {
+                Ok((c, r, Some(f))) => (c, r, f),
+                _ => return None, // unknown length (or unreadable): the decode decides
+            },
+        };
+        (sample_rate > 0 && frames as f64 / sample_rate as f64 > STREAM_FIRST_S)
+            .then(|| StreamInfo { path: path.to_path_buf(), channels, sample_rate, frames })
+    }
+
+    /// Queues a load of `path` at `rate` for the decode pool unless one is already queued there
+    /// (a play still jumps a queued preload).
+    fn load(&mut self, path: &str, rate: u32, evict: bool, play: bool) {
+        let k = (path.to_string(), rate);
+        if self.loading.get(&k).is_some_and(|hi| *hi || !play) {
+            return;
+        }
+        let job = DecodeJob { path: path.into(), rate, base: self.cache.peek(Path::new(path)), evict };
+        let q = if play { &self.decode_hi } else { &self.decode_lo };
+        if q.send(job).is_ok() {
+            self.loading.insert(k, play);
+        }
+    }
+
+    /// A load finished: cache it and start (or fail) the plays waiting for it.
+    fn decode_done(&mut self, d: DecodeDone) {
+        if self.loading.remove(&(d.path.clone(), d.rate)).is_none() {
+            return; // unloaded meanwhile (or a duplicate already served)
+        }
+        let (plays, rest) = std::mem::take(&mut self.waiting).into_iter().partition(|(_, r, rate)| r.path == d.path && *rate == d.rate);
+        self.waiting = rest;
+        let plays: Vec<(u64, PlayRequest, u32)> = plays;
+        let loaded = match d.result {
+            Ok(p) => self.cache.insert(p, d.evict || !plays.is_empty()),
+            Err(e) => {
+                tracing::debug!(path = %d.path, error = %e, "decode failed");
+                for (id, req, _) in plays {
+                    tracing::warn!(path = %req.path, reason = decode_reason(&e), cue = is_cue(id), "play failed");
+                    self.emit_for(id, EngineEvent::PlayFailed { path: req.path, reason: decode_reason(&e).into() });
+                }
+                return;
+            }
+        };
+        self.shared.resamples.store(self.cache.resample_count(), SeqCst);
+        for (id, req, _) in plays {
+            self.emit_for(id, EngineEvent::Decoded { voice: id, path: req.path.clone() });
+            self.try_start(id, req, Some(loaded.clone()));
+        }
     }
 
     /// Plays the cue copy of voice `id` (its request carries the route): pre-fader, no Program.
@@ -1821,13 +1999,20 @@ impl Worker {
         self.rewire();
     }
 
-    /// Plays still waiting for their device to open; `None` drops them all.
+    /// Plays still waiting for their device to open or their decode; `None` drops them all.
     fn drop_queued(&mut self, path: Option<&str>) {
         self.drop_queued_where(|_, r| path.is_none_or(|p| p == r.path));
     }
 
     fn drop_queued_where(&mut self, pred: impl Fn(u64, &PlayRequest) -> bool) {
         let mut gone = Vec::new();
+        self.waiting.retain(|(id, r, _)| {
+            let keep = !pred(*id, r);
+            if !keep {
+                gone.push((*id, r.path.clone()));
+            }
+            keep
+        });
         for slot in self.devices.values_mut() {
             if let Slot::Opening(plays) = slot {
                 plays.retain(|(id, r)| {
@@ -1845,8 +2030,9 @@ impl Worker {
     }
 
     /// Applies a fader, loop, filter or seek change to plays of `path` still queued behind a
-    /// device open, so the voice starts the way the caller last set it.
+    /// device open or a decode, so the voice starts the way the caller last set it.
     fn patch_queued(&mut self, path: &str, change: impl Fn(u64, &mut PlayRequest)) {
+        self.waiting.iter_mut().filter(|(_, r, _)| r.path == path).for_each(|(id, r, _)| change(*id, r));
         for slot in self.devices.values_mut() {
             if let Slot::Opening(plays) = slot {
                 plays.iter_mut().filter(|(_, r)| r.path == path).for_each(|(id, r)| change(*id, r));

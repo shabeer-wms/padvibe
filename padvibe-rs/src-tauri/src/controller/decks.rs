@@ -233,6 +233,7 @@ impl Controller {
         deck.duration = duration;
         deck.cue = None;
         self.decks_changed();
+        self.preload_all();
     }
 
     /// From the deck's position; a deck without a track or already playing ignores it.
@@ -559,6 +560,14 @@ impl Controller {
                 if *ended && !pausing {
                     self.auto_next(d, 0);
                 }
+            }
+            EngineEvent::Decoding { voice, .. } | EngineEvent::Decoded { voice, .. } => {
+                let Some(d) = self.decks.by_voice(*voice) else { return false };
+                let grace = if matches!(e, EngineEvent::Decoding { .. }) { DECODE_GRACE } else { Duration::ZERO };
+                if let DeckPhase::Starting(_, since) = &mut self.decks.decks[d].phase {
+                    *since = self.clock.now() + grace;
+                }
+                return true;
             }
             EngineEvent::PlayFailed { path, .. } => {
                 for deck in &mut self.decks.decks {

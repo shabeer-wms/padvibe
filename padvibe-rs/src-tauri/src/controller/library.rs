@@ -22,7 +22,7 @@ impl Controller {
     pub fn set_library(&mut self, library: Library) {
         self.library = Some(library);
         self.sanitize_current_bank();
-        self.predecode_current_bank();
+        self.preload_all();
     }
 
     /// Validates mp3/wav/ogg/flac, copies the file into the library (a library file is used in
@@ -49,6 +49,7 @@ impl Controller {
         if let Some(old) = old.filter(|o| *o != path) {
             self.release(&old);
         }
+        self.preload_all();
         Ok(())
     }
 
@@ -135,9 +136,18 @@ impl Controller {
         }
     }
 
-    /// Warms the engine's decode cache for the active bank's files.
-    pub fn predecode_current_bank(&mut self) {
-        // TODO(engine gap): `EngineHandle` has no preload command yet. When it gains one that decodes
-        // on the engine thread without blocking commands, send the active bank's paths here.
+    /// Warms the engine's decode cache in the background: the active bank first, then every other
+    /// bank and the decks' files (deduplicated and bounded by the cache budget in the engine).
+    pub fn preload_all(&mut self) {
+        let active = self.groups[self.active].pads.iter();
+        let others = self.groups.iter().enumerate().filter(|(b, _)| *b != self.active).flat_map(|(_, g)| &g.pads);
+        let mut seen = HashSet::new();
+        let paths: Vec<String> = active
+            .chain(others)
+            .filter_map(|p| p.path.clone())
+            .chain(self.deck_paths())
+            .filter(|p| seen.insert(p.clone()))
+            .collect();
+        self.engine.preload(paths);
     }
 }

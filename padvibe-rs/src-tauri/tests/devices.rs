@@ -217,11 +217,12 @@ impl Rig {
         self.next_with(|| {})
     }
 
-    /// Next event other than `DevicesChanged` and `EngineError` (enumeration and stall noise).
+    /// Next event other than `DevicesChanged`, `EngineError` and `Decoding` (enumeration, stall
+    /// and decode noise).
     fn next_quiet(&self, mut between: impl FnMut()) -> EngineEvent {
         loop {
             match self.next_with(&mut between) {
-                EngineEvent::DevicesChanged | EngineEvent::EngineError(_) => continue,
+                EngineEvent::DevicesChanged | EngineEvent::EngineError(_) | EngineEvent::Decoding { .. } | EngineEvent::Decoded { .. } => continue,
                 e => return e,
             }
         }
@@ -986,7 +987,7 @@ fn engine_panic_fails_plays_still_waiting_for_a_device() {
         match r.next() {
             EngineEvent::PlayFailed { reason, .. } => failed.push(reason),
             EngineEvent::EngineError(m) if m.contains("engine stopped") => error = true,
-            EngineEvent::DevicesChanged | EngineEvent::EngineError(_) => {}
+            EngineEvent::DevicesChanged | EngineEvent::EngineError(_) | EngineEvent::Decoding { .. } | EngineEvent::Decoded { .. } => {}
             e => panic!("{e:?}"),
         }
     }

@@ -333,7 +333,7 @@ impl Controller {
         self.active = i;
         self.switch_guard_until = Some(self.clock.now() + SWITCH_GUARD);
         self.sanitize_current_bank();
-        self.predecode_current_bank();
+        self.preload_all();
         Ok(())
     }
 
@@ -489,6 +489,10 @@ impl Controller {
             }
             EngineEvent::PlayFailed { path, reason } => {
                 // A path no pad tracks (released meanwhile) gets no entry: the map stays bounded.
+            // Waiting for its decode, not for the device: the 2 s window opens once it is done
+            // (a decode stuck past the grace still expires).
+            EngineEvent::Decoding { voice, path } => self.open_start_window(voice, &path, DECODE_GRACE),
+            EngineEvent::Decoded { voice, path } => self.open_start_window(voice, &path, Duration::ZERO),
                 if let Some(t) = self.tracks.get_mut(&path) {
                     t.outstanding = t.outstanding.saturating_sub(1);
                     if matches!(t.phase, Phase::Starting { .. }) && t.outstanding == 0 {
@@ -520,6 +524,16 @@ impl Controller {
 
     /// Drains engine events, expires stale starts, saves throttled volumes, refreshes positions
     /// from the engine and emits `state`/`transport` per the coalescing policy.
+    /// Restarts the confirmation window of the start `voice` of `path`, `extra` from now.
+    fn open_start_window(&mut self, voice: u64, path: &str, extra: Duration) {
+        let at = self.clock.now() + extra;
+        if let Some(Phase::Starting { voice: v, since }) = self.tracks.get_mut(path).map(|t| &mut t.phase) {
+            if *v == voice {
+                *since = at;
+            }
+        }
+    }
+
     pub fn tick(&mut self) {
         while let Ok(e) = self.events.try_recv() {
             self.handle_engine_event(e);

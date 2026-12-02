@@ -256,6 +256,13 @@ fn repeat_trigger_while_starting_is_ignored() {
 #[test]
 fn starting_expires_after_2s_without_confirmation() {
     let mut r = rig();
+    // Decoded beforehand, so the start waits only on the device.
+    r.engine.preload(vec![r.dir.path().join(A).to_string_lossy().into_owned()]);
+    let end = Instant::now() + TIMEOUT;
+    while r.engine.cache_bytes() == 0 {
+        assert!(Instant::now() < end, "preload did not finish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     r.ctl.play_pad(0).unwrap(); // never pumped: the device never adopts the voice
     r.clock.advance(Duration::from_millis(1900));
     r.ctl.tick();
@@ -269,6 +276,41 @@ fn starting_expires_after_2s_without_confirmation() {
     assert_eq!(r.voices(), 0);
     assert_eq!(r.state(0), PadState::Stopped);
     assert_eq!(r.notices().len(), 1, "the cancellation is silent");
+}
+
+#[test]
+fn a_start_waiting_for_its_decode_is_not_cancelled_as_slow() {
+    let mut r = rig();
+    let a = r.dir.path().join(A).to_string_lossy().into_owned();
+    r.engine.slow_decode(&a, Duration::from_millis(1000));
+    r.ctl.play_pad(0).unwrap();
+    r.settle(200, true); // the engine reports Decoding
+    r.clock.advance(Duration::from_secs(3));
+    r.ctl.tick();
+    assert_eq!(r.state(0), PadState::Starting);
+    assert!(r.notices().is_empty(), "{:?}", r.notices());
+    r.settle(900, true);
+    r.until("playing", |r| r.state(0) == PadState::Playing);
+    assert_eq!(r.voices(), 1);
+    assert!(r.notices().is_empty());
+}
+
+#[test]
+fn a_wedged_device_still_expires_2s_after_the_decode_is_done() {
+    let mut r = rig();
+    let a = r.dir.path().join(A).to_string_lossy().into_owned();
+    r.engine.slow_decode(&a, Duration::from_millis(300));
+    r.ctl.play_pad(0).unwrap();
+    r.settle(600, false); // decoded, but the device never runs its callback
+    r.clock.advance(Duration::from_millis(1900));
+    r.ctl.tick();
+    assert_eq!(r.state(0), PadState::Starting);
+    r.clock.advance(Duration::from_millis(150));
+    r.ctl.tick();
+    assert_eq!(r.state(0), PadState::Stopped);
+    assert_eq!(r.notices(), vec!["Audio device is slow to respond".to_string()]);
+    r.settle(200, true);
+    assert_eq!(r.voices(), 0, "the cancelled start never plays");
 }
 
 #[test]

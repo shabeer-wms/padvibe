@@ -52,6 +52,8 @@ struct Rig {
     h: EngineHandle,
     ev: Receiver<EngineEvent>,
     dir: tempfile::TempDir,
+    /// `VoiceStarted` seen before `started` asked for it.
+    early: std::sync::Mutex<HashSet<u64>>,
 }
 
 fn rig() -> Rig {
@@ -62,7 +64,7 @@ fn rig_on(sink: NullSinkFactory) -> Rig {
     let sink = Arc::new(sink);
     let h = Engine::start(sink.clone() as Arc<dyn SinkFactory>, EngineSettings::default()).unwrap();
     let ev = h.events();
-    Rig { sink, h, ev, dir: tempfile::tempdir().unwrap() }
+    Rig { sink, h, ev, dir: tempfile::tempdir().unwrap(), early: Default::default() }
 }
 
 impl Rig {
@@ -92,8 +94,18 @@ impl Rig {
         last
     }
 
-    /// Next event within 2 s, calling `between` while waiting.
+    /// Next event within 2 s, calling `between` while waiting (`Decoding` is skipped: see `raw`).
     fn next_with(&self, mut between: impl FnMut()) -> EngineEvent {
+        loop {
+            match self.raw(&mut between) {
+                EngineEvent::Decoding { .. } | EngineEvent::Decoded { .. } => {}
+                e => return e,
+            }
+        }
+    }
+
+    /// Next event of any kind within 2 s.
+    fn raw(&self, mut between: impl FnMut()) -> EngineEvent {
         let end = Instant::now() + TIMEOUT;
         while Instant::now() < end {
             between();
@@ -102,6 +114,14 @@ impl Rig {
             }
         }
         panic!("no engine event within 2 s");
+    }
+
+    /// The play `id` reports it waits for its decode.
+    fn decoding(&self, id: u64) {
+        match self.raw(|| {}) {
+            EngineEvent::Decoding { voice, .. } if voice == id => {}
+            e => panic!("expected Decoding({id}), got {e:?}"),
+        }
     }
 
     fn next(&self) -> EngineEvent {
@@ -115,11 +135,20 @@ impl Rig {
         })
     }
 
-    /// `VoiceStarted` fires once the device callback has adopted the voice.
+    /// `VoiceStarted` fires once the device callback has adopted the voice. Different uncached
+    /// files decode in parallel, so their starts may come in any order: others seen first are kept.
     fn started(&self, id: u64) {
-        match self.next_adopting() {
-            EngineEvent::VoiceStarted { voice, .. } if voice == id => {}
-            e => panic!("expected VoiceStarted({id}), got {e:?}"),
+        if self.early.lock().unwrap().remove(&id) {
+            return;
+        }
+        loop {
+            match self.next_adopting() {
+                EngineEvent::VoiceStarted { voice, .. } if voice == id => return,
+                EngineEvent::VoiceStarted { voice, .. } => {
+                    self.early.lock().unwrap().insert(voice);
+                }
+                e => panic!("expected VoiceStarted({id}), got {e:?}"),
+            }
         }
     }
 
@@ -146,6 +175,35 @@ impl Rig {
             }
         }
         other
+    }
+
+    /// `VoiceStarted(id)` with no `Decoding` before it (the audio was ready).
+    fn started_now(&self, id: u64) {
+        match self.raw(|| {
+            self.pump(0);
+        }) {
+            EngineEvent::VoiceStarted { voice, .. } if voice == id => {}
+            e => panic!("expected VoiceStarted({id}) at once, got {e:?}"),
+        }
+    }
+
+    /// Pumps until a voice finishes; returns it.
+    fn finished_after_pumping(&self) -> u64 {
+        match self.next_with(|| {
+            self.pump(256);
+        }) {
+            EngineEvent::VoiceFinished { voice, .. } => voice,
+            e => panic!("expected VoiceFinished, got {e:?}"),
+        }
+    }
+
+    /// Polls `ok` for up to 5 s.
+    fn wait_snapshot_long(&self, ok: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !ok() {
+            assert!(Instant::now() < end, "condition not met within 5 s");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Polls the snapshot (no pumping) until `ok` holds.
@@ -738,7 +796,7 @@ fn dropping_the_last_handle_stops_and_joins_the_engine_thread() {
     let running = r.h.running_flag();
     let clone = r.h.clone();
     assert!(running.load(Ordering::SeqCst));
-    let Rig { h, ev, sink, dir } = r;
+    let Rig { h, ev, sink, dir, .. } = r;
     drop(h);
     assert!(running.load(Ordering::SeqCst), "a clone still holds the engine");
     let t = Instant::now();
@@ -982,4 +1040,97 @@ fn analyze_silence_reports_silent_and_missing_files() {
     assert!(r.h.analyze_silence(&missing).is_err());
     // The engine still answers commands afterwards.
     assert!(r.barrier().is_empty());
+}
+
+// ---- decoding off the engine thread ----
+
+#[test]
+fn slow_decode_never_stalls_the_engine_thread() {
+    let r = rig();
+    let a = r.wav("a.wav", RATE, 0.3);
+    let va = r.h.play(req(&a));
+    r.started(va);
+    let b = r.wav("b.wav", RATE, 0.2);
+    r.h.slow_decode(&b, Duration::from_millis(1000));
+    let vb = r.h.play(req(&b));
+    let t = Instant::now();
+    r.decoding(vb);
+    // While b decodes: a keeps playing (meters move), a stop and two failing plays are served at once.
+    close(last(&r.pump(1024)).0, 0.3f32.tanh());
+    assert!(r.h.snapshot().levels.peak_l > 0.0);
+    r.h.stop_path(&a);
+    assert_eq!(r.finished(), va);
+    assert!(r.barrier().is_empty());
+    assert!(t.elapsed() < Duration::from_millis(500), "engine stalled for {:?}", t.elapsed());
+    // Then b starts by itself once its decode is done.
+    r.started(vb);
+    assert!(t.elapsed() >= Duration::from_millis(1000));
+    close(last(&r.pump(1024)).0, 0.2f32.tanh());
+}
+
+#[test]
+fn a_start_cancelled_while_decoding_never_plays() {
+    let r = rig();
+    let warm = r.wav("warm.wav", 100, 0.1); // opens the device
+    let w = r.h.play(req(&warm));
+    r.started(w);
+    r.finished_after_pumping();
+    let b = r.wav("b.wav", RATE, 0.5);
+    r.h.slow_decode(&b, Duration::from_millis(300));
+    let vb = r.h.play(req(&b));
+    r.decoding(vb);
+    r.h.stop_path(&b);
+    assert_eq!(r.next(), EngineEvent::PlayFailed { path: b.clone(), reason: STOPPED_BEFORE_START.into() });
+    let end = Instant::now() + Duration::from_millis(600); // well past the decode
+    while Instant::now() < end {
+        assert!(r.pump(256).iter().all(|s| *s == 0.0), "a cancelled start was heard");
+        assert!(r.ev.try_recv().is_err(), "a cancelled start produced an event");
+    }
+    assert!(r.h.snapshot().voices.is_empty());
+    // The decode was still cached: the next press starts with no wait.
+    let again = r.h.play(req(&b));
+    r.started_now(again);
+}
+
+#[test]
+fn a_long_uncached_file_starts_from_a_stream_at_once() {
+    let r = rig();
+    let long = r.wav("long.wav", 10 * RATE, 0.25); // 10 s
+    r.h.slow_decode(&long, Duration::from_secs(5)); // its cache decode is far behind
+    let id = r.h.play(req(&long));
+    r.started_now(id);
+    let mut heard = false;
+    let end = Instant::now() + Duration::from_millis(500);
+    while !heard && Instant::now() < end {
+        heard = r.pump(256).iter().any(|s| *s != 0.0);
+    }
+    assert!(heard, "the stream never produced audio");
+}
+
+#[test]
+fn preload_fills_the_cache_without_blocking_another_play() {
+    let r = rig();
+    let warm = r.wav("warm.wav", 100, 0.1); // opens the device so preloads use its rate
+    let w = r.h.play(req(&warm));
+    r.started(w);
+    r.finished_after_pumping();
+    let x = r.wav("x.wav", RATE, 0.1);
+    let y = r.wav("y.wav", RATE, 0.1);
+    let z = r.wav("z.wav", RATE, 0.1);
+    r.h.slow_decode(&x, Duration::from_millis(800));
+    r.h.slow_decode(&y, Duration::from_millis(800));
+    let before = r.h.cache_bytes();
+    r.h.preload(vec![x.clone(), y.clone(), x.clone()]);
+    // A press of another pad is decoded by the play-only thread, not queued behind the preloads.
+    let t = Instant::now();
+    let vz = r.h.play(req(&z));
+    r.started(vz);
+    assert!(t.elapsed() < Duration::from_millis(500), "the play waited {:?} behind preloads", t.elapsed());
+    let full = before + 3 * RATE * 4;
+    r.wait_snapshot_long(|| r.h.cache_bytes() >= full);
+    // Preloaded: both start at once.
+    for p in [&x, &y] {
+        let id = r.h.play(req(p));
+        r.started_now(id);
+    }
 }
