@@ -1,0 +1,319 @@
+//! One Tauri command per wrapper in `ui/src/lib/api.ts` (authoritative names and arguments;
+//! Tauri maps the UI's camelCase keys to these snake_case parameters). Every command runs off
+//! the main thread (`async`), holds the controller lock only for the controller call, and
+//! returns the controller's readable message as the error.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tauri::{AppHandle, Runtime, State};
+
+use crate::app::Core;
+use crate::controller::{is_supported_audio, Controller, CtlResult};
+use crate::events::LearnTargetArg;
+use crate::model::FilterType;
+use crate::snapshot::StateSnapshot;
+use crate::storage::library::Library;
+
+type Shared<'a> = State<'a, Arc<Core>>;
+type Res<T = ()> = Result<T, String>;
+
+fn ctl<T>(core: &Core, f: impl FnOnce(&mut Controller) -> CtlResult<T>) -> Res<T> {
+    core.with(f)?.map_err(|e| e.to_string())
+}
+
+/// Runs blocking work (file copies, decoding, engine restarts) on the blocking pool.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command(async)]
+pub fn get_state(core: Shared<'_>) -> Res<StateSnapshot> {
+    core.with(|c| c.state_snapshot())
+}
+
+// ---- transport and pads ----
+
+#[tauri::command(async)]
+pub fn play_pad(core: Shared<'_>, i: usize) -> Res {
+    ctl(&core, |c| c.play_pad(i))
+}
+
+#[tauri::command(async)]
+pub fn stop_pad(core: Shared<'_>, i: usize) -> Res {
+    ctl(&core, |c| c.stop_pad(i))
+}
+
+#[tauri::command(async)]
+pub fn stop_all(core: Shared<'_>) -> Res {
+    core.with(|c| c.stop_all())
+}
+
+#[tauri::command(async)]
+pub fn seek_pad(core: Shared<'_>, i: usize, fraction: f64) -> Res {
+    ctl(&core, |c| c.seek_pad(i, fraction))
+}
+
+#[tauri::command(async)]
+pub fn skip_pad(core: Shared<'_>, i: usize, seconds: f64) -> Res {
+    ctl(&core, |c| c.skip_pad(i, seconds))
+}
+
+#[tauri::command(async)]
+pub fn restart_pad(core: Shared<'_>, i: usize) -> Res {
+    ctl(&core, |c| c.restart_pad(i))
+}
+
+/// Copies the file into the library BEFORE taking the controller lock (the controller's
+/// `assign_file` contract), then hands the library path over.
+#[tauri::command]
+pub async fn assign_file(core: Shared<'_>, i: usize, path: String) -> Res {
+    let src = PathBuf::from(&path);
+    let library = Library::new(core.library.clone());
+    let path = blocking(move || {
+        Ok(if is_supported_audio(&src) && src.is_file() && !library.is_inside(&src) {
+            // A failed copy falls through: the controller uses the file in place or reports it.
+            library.import(&src).unwrap_or(src)
+        } else {
+            src
+        })
+    })
+    .await?;
+    ctl(&core, |c| c.assign_file(i, &path))
+}
+
+#[tauri::command(async)]
+pub fn clear_pad(core: Shared<'_>, i: usize) -> Res {
+    ctl(&core, |c| c.clear_pad(i))
+}
+
+#[tauri::command(async)]
+pub fn rename_pad(core: Shared<'_>, i: usize, name: String) -> Res {
+    ctl(&core, |c| c.rename_pad(i, name))
+}
+
+#[tauri::command(async)]
+pub fn add_pad(core: Shared<'_>, background: bool) -> Res {
+    core.with(|c| {
+        c.add_pad(background);
+    })
+}
+
+#[tauri::command(async)]
+pub fn remove_pad(core: Shared<'_>, i: usize) -> Res {
+    ctl(&core, |c| c.remove_pad(i))
+}
+
+// ---- pad settings ----
+
+#[tauri::command(async)]
+pub fn set_pad_looping(core: Shared<'_>, i: usize, on: bool) -> Res {
+    ctl(&core, |c| c.set_pad_looping(i, on))
+}
+
+#[tauri::command(async)]
+pub fn set_pad_background(core: Shared<'_>, i: usize, on: bool) -> Res {
+    ctl(&core, |c| c.set_pad_background(i, on))
+}
+
+#[tauri::command(async)]
+pub fn set_pad_shortcut(core: Shared<'_>, i: usize, key: Option<String>) -> Res {
+    ctl(&core, |c| c.set_pad_shortcut(i, key))
+}
+
+#[tauri::command(async)]
+pub fn set_pad_midi(core: Shared<'_>, i: usize, id: Option<i64>) -> Res {
+    ctl(&core, |c| c.set_pad_midi(i, id))
+}
+
+#[tauri::command(async)]
+pub fn set_pad_output(core: Shared<'_>, i: usize, device: Option<String>, channels: Option<Vec<u32>>) -> Res {
+    ctl(&core, |c| c.set_pad_output(i, device, channels))
+}
+
+#[tauri::command(async)]
+pub fn set_pad_filter(core: Shared<'_>, i: usize, filter_type: FilterType, hz: f64) -> Res {
+    ctl(&core, |c| c.set_pad_filter(i, filter_type, hz))
+}
+
+#[tauri::command(async)]
+pub fn assign_pad_fader(core: Shared<'_>, i: usize, fader: Option<String>) -> Res {
+    ctl(&core, |c| c.assign_pad_fader(i, fader))
+}
+
+// ---- volumes ----
+
+#[tauri::command(async)]
+pub fn update_pad_volume(core: Shared<'_>, i: usize, volume: f64) -> Res {
+    ctl(&core, |c| c.update_pad_volume(i, volume))
+}
+
+#[tauri::command(async)]
+pub fn update_fader_volume(core: Shared<'_>, idx: usize, volume: f64) -> Res {
+    ctl(&core, |c| c.update_fader_volume(idx, volume))
+}
+
+#[tauri::command(async)]
+pub fn update_master_volume(core: Shared<'_>, volume: f64) -> Res {
+    ctl(&core, |c| c.update_master_volume(volume))
+}
+
+// ---- faders ----
+
+#[tauri::command(async)]
+pub fn add_fader(core: Shared<'_>, name: String) -> Res<String> {
+    ctl(&core, |c| c.add_fader(name))
+}
+
+#[tauri::command(async)]
+pub fn rename_fader(core: Shared<'_>, id: String, name: String) -> Res {
+    ctl(&core, |c| c.rename_fader(&id, name))
+}
+
+#[tauri::command(async)]
+pub fn delete_fader(core: Shared<'_>, id: String) -> Res {
+    ctl(&core, |c| c.delete_fader(&id))
+}
+
+#[tauri::command(async)]
+pub fn set_fader_midi(core: Shared<'_>, id: String, cc: Option<i64>) -> Res {
+    ctl(&core, |c| c.set_fader_midi(&id, cc))
+}
+
+// ---- banks ----
+
+#[tauri::command(async)]
+pub fn switch_tab(core: Shared<'_>, i: usize) -> Res {
+    ctl(&core, |c| c.switch_tab(i))
+}
+
+#[tauri::command(async)]
+pub fn add_bank(core: Shared<'_>, name: String) -> Res {
+    ctl(&core, |c| c.add_bank(name))
+}
+
+#[tauri::command(async)]
+pub fn rename_bank(core: Shared<'_>, i: usize, name: String) -> Res {
+    ctl(&core, |c| c.rename_bank(i, name))
+}
+
+#[tauri::command(async)]
+pub fn delete_bank(core: Shared<'_>, i: usize) -> Res {
+    ctl(&core, |c| c.delete_bank(i))
+}
+
+// ---- devices and MIDI ----
+
+#[tauri::command(async)]
+pub fn select_audio_device(core: Shared<'_>, name: Option<String>) -> Res {
+    core.with(|c| c.select_global_device(name))
+}
+
+#[tauri::command(async)]
+pub fn refresh_audio_devices(core: Shared<'_>) -> Res {
+    core.with(|c| c.refresh_audio_devices())
+}
+
+#[tauri::command(async)]
+pub fn refresh_midi_devices(core: Shared<'_>) -> Res {
+    core.with(|c| c.midi_refresh())
+}
+
+#[tauri::command(async)]
+pub fn midi_connect(core: Shared<'_>, name: String) -> Res {
+    core.with(|c| c.midi_connect(name))
+}
+
+#[tauri::command(async)]
+pub fn midi_disconnect(core: Shared<'_>) -> Res {
+    core.with(|c| c.midi_disconnect())
+}
+
+#[tauri::command(async)]
+pub fn start_learn(core: Shared<'_>, target: LearnTargetArg) -> Res {
+    let target = target.to_target()?;
+    ctl(&core, |c| c.start_learn(target))
+}
+
+#[tauri::command(async)]
+pub fn cancel_learn(core: Shared<'_>) -> Res {
+    core.with(|c| c.cancel_learn())
+}
+
+// ---- app ----
+
+#[tauri::command(async)]
+pub fn set_setting(core: Shared<'_>, key: String, value: String) -> Res {
+    ctl(&core, |c| c.set_setting(&key, &value))
+}
+
+/// 100 peaks normalized to 0..1, or the readable error.
+pub fn waveform_peaks(path: &Path) -> Res<Vec<f32>> {
+    crate::audio::waveform::waveform(path, 100).map(|(peaks, _)| peaks).map_err(|e| {
+        tracing::debug!(path = %path.display(), error = %e, "waveform failed");
+        format!("Could not read {}", path.display())
+    })
+}
+
+/// Decodes on the blocking pool, never under the controller lock or on the main thread.
+#[tauri::command]
+pub async fn get_waveform(path: String) -> Res<Vec<f32>> {
+    blocking(move || waveform_peaks(Path::new(&path))).await
+}
+
+#[tauri::command]
+pub async fn open_timer_window<R: Runtime>(app: AppHandle<R>) -> Res {
+    crate::windows::open_timer(&app).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn restart_engine(core: Shared<'_>) -> Res {
+    let core = Arc::clone(&core);
+    blocking(move || core.restart_engine()).await
+}
+
+pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        get_state,
+        play_pad,
+        stop_pad,
+        stop_all,
+        seek_pad,
+        skip_pad,
+        restart_pad,
+        assign_file,
+        clear_pad,
+        rename_pad,
+        add_pad,
+        remove_pad,
+        set_pad_looping,
+        set_pad_background,
+        set_pad_shortcut,
+        set_pad_midi,
+        set_pad_output,
+        set_pad_filter,
+        assign_pad_fader,
+        update_pad_volume,
+        update_fader_volume,
+        update_master_volume,
+        add_fader,
+        rename_fader,
+        delete_fader,
+        set_fader_midi,
+        switch_tab,
+        add_bank,
+        rename_bank,
+        delete_bank,
+        select_audio_device,
+        refresh_audio_devices,
+        refresh_midi_devices,
+        midi_connect,
+        midi_disconnect,
+        start_learn,
+        cancel_learn,
+        set_setting,
+        get_waveform,
+        open_timer_window,
+        restart_engine,
+    ]
+}

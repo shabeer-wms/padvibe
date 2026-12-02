@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "timer",
+  "description": "Timer overlay window: events, dragging the borderless window and closing it",
+  "windows": ["timer"],
+  "permissions": ["core:default", "core:window:allow-close", "core:window:allow-start-dragging"]
+}

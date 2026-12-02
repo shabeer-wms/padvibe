@@ -19,7 +19,7 @@ rusqlite = { version = "=0.43.0", features = ["bundled", "functions"] }
 serde_json = "=1.0.154"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 midir = "=0.11.2"
-tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "json"] }
@@ -29,8 +29,13 @@ rtrb = "=0.4.1"
 crossbeam-channel = "=0.5.17"
 audioadapter-buffers = "=5.2.0"
 cpal = "=0.18.2"
+tauri-plugin-single-instance = "=2.5.5"
+tauri-plugin-window-state = "=2.5.1"
+tauri-plugin-dialog = "=2.9.0"
+local-ip-address = "=0.6.13"
 
 [dev-dependencies]
 tempfile = "=3.27.0"
 hound = "=3.5.1"
+tauri = { version = "=2.13.0", features = ["test"] }
 tokio = { version = "=1.54.1", features = ["test-util", "io-util"] }
