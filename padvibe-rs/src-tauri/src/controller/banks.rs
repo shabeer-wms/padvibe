@@ -14,6 +14,16 @@ impl Controller {
         self.switch_tab(i)
     }
 
+    /// The next bank (stopping audio, as a tab switch does); false at the last bank (no wrap).
+    pub fn next_bank(&mut self) -> bool {
+        self.active + 1 < self.groups.len() && self.switch_tab(self.active + 1).is_ok()
+    }
+
+    /// The previous bank; false at the first bank (no wrap).
+    pub fn prev_bank(&mut self) -> bool {
+        self.active > 0 && self.switch_tab(self.active - 1).is_ok()
+    }
+
     pub fn rename_bank(&mut self, i: usize, name: String) -> CtlResult {
         self.groups.get(i).ok_or(CtlError::InvalidIndex)?;
         self.groups[i].name = clean_name(name)?;

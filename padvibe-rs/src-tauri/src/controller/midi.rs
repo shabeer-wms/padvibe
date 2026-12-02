@@ -160,6 +160,14 @@ impl Controller {
     /// Dispatches one message (see the spec's MIDI section); a pending learn takes the first
     /// qualifying message instead.
     pub fn on_midi(&mut self, m: MidiMessage) {
+        if matches!(m.kind, MidiMsgKind::NoteOff) {
+            // Releases a `hold` pad on the note (a no-op for other pads).
+            let id = encode(MidiKind::Note, m.channel, m.number);
+            if let Some(i) = self.groups[self.active].pads.iter().position(|p| p.midi_note == Some(id)) {
+                let _ = self.release_pad(i);
+            }
+            return;
+        }
         let kind = match m.kind {
             MidiMsgKind::NoteOn => MidiKind::Note,
             MidiMsgKind::ControlChange => MidiKind::ControlChange,
@@ -173,9 +181,7 @@ impl Controller {
         let pad = self.groups[self.active].pads.iter().position(|p| p.midi_note == Some(id));
         match (kind, pad) {
             (MidiKind::ControlChange, Some(i)) => {
-                if m.value > 0 {
-                    let _ = self.play_pad(i);
-                }
+                let _ = if m.value > 0 { self.play_pad(i) } else { self.release_pad(i) };
             }
             (MidiKind::ControlChange, None) => {
                 let v = m.value as f64 / 127.0;

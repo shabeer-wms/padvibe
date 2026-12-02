@@ -21,6 +21,11 @@ pub fn stored_buffer_frames(storage: &Storage) -> u32 {
         .unwrap_or(EngineSettings::default().buffer_frames)
 }
 
+/// Only `true` and `false`.
+fn strict_bool(v: &str) -> CtlResult<bool> {
+    v.parse().map_err(|_| CtlError::InvalidValue)
+}
+
 impl Controller {
     /// Keys and values as the UI sends them (strings). `gridColumns` snaps down to a choice
     /// (4, 5, 6, 8, 10); `bufferFrames` is saved and applies on the next engine restart.
@@ -50,6 +55,8 @@ impl Controller {
                 let ms: u64 = value.parse().map_err(|_| CtlError::InvalidValue)?;
                 s.webhook_interval_ms = ms.max(MIN_WEBHOOK_MS);
             }
+            "padRemaining" => s.pad_remaining = strict_bool(value)?,
+            "globalHotkeys" => s.global_hotkeys = strict_bool(value)?,
             BUFFER_KEY => {
                 let frames: u32 = value.parse().ok().filter(|v| BUFFER_FRAMES.contains(v)).ok_or(CtlError::InvalidValue)?;
                 self.saved("settings", self.storage.set_setting(BUFFER_KEY, &frames.to_string()));

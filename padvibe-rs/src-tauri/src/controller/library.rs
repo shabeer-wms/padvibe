@@ -33,7 +33,9 @@ impl Controller {
     /// here is only a fallback. `sanitize_current_bank` still copies under the lock, but only for
     /// old out-of-library paths, once per path.
     pub fn assign_file(&mut self, i: usize, src: &Path) -> CtlResult {
-        self.pad(i)?;
+        if self.pad(i)?.kind == crate::model::PadKind::StopAll {
+            return Err(CtlError::StopAllPad);
+        }
         let name = file_name(&path_string(src));
         if !is_supported_audio(src) {
             return Err(CtlError::UnsupportedFile(name));

@@ -264,6 +264,21 @@ fn note_off_ignored() {
 }
 
 #[test]
+fn note_off_and_cc_0_release_a_hold_pad() {
+    let mut r = rig();
+    r.ctl.set_pad_play_mode(0, padvibe_lib::model::PlayMode::Hold).unwrap();
+    r.ctl.on_midi(m(MidiMsgKind::NoteOn, 0, 60, 100));
+    assert_eq!(r.state(0, 0), PadState::Starting);
+    r.ctl.on_midi(m(MidiMsgKind::NoteOff, 0, 60, 0));
+    assert_eq!(r.state(0, 0), PadState::Stopped);
+    r.ctl.set_pad_play_mode(3, padvibe_lib::model::PlayMode::Hold).unwrap();
+    r.ctl.on_midi(m(MidiMsgKind::ControlChange, 0, 20, 127));
+    assert_eq!(r.state(0, 3), PadState::Starting);
+    r.ctl.on_midi(m(MidiMsgKind::ControlChange, 0, 20, 0));
+    assert_eq!(r.state(0, 3), PadState::Stopped);
+}
+
+#[test]
 fn aftertouch_and_pitchbend_ignored() {
     let mut r = rig();
     r.ctl.on_midi(m(MidiMsgKind::PolyAftertouch, 0, 60, 100));

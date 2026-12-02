@@ -6,7 +6,7 @@
 //! from its trigger until the engine confirms (`VoiceStarted`) or refuses (`PlayFailed`); only
 //! `handle_engine_event` turns a start into `Playing` or a finish into `Stopped`/a paused cursor.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -70,6 +70,10 @@ pub enum CtlError {
     EmptyName,
     /// `set_setting` with a key it does not know.
     UnknownSetting(String),
+    /// A file for a `stopAll` pad.
+    StopAllPad,
+    /// A trim outside the file, or an end less than 50 ms after the start.
+    InvalidTrim,
 }
 
 impl std::fmt::Display for CtlError {
@@ -85,6 +89,10 @@ impl std::fmt::Display for CtlError {
             CtlError::LastBank => f.write_str("The last bank cannot be deleted"),
             CtlError::EmptyName => f.write_str("Name cannot be empty"),
             CtlError::UnknownSetting(key) => write!(f, "Unknown setting: {key}"),
+            CtlError::StopAllPad => f.write_str("A Stop all pad cannot hold a file. Make it a sample pad first"),
+            CtlError::InvalidTrim => {
+                f.write_str("Trim must start at 0 s or later and end at least 50 ms after the start, within the file")
+            }
         }
     }
 }
@@ -113,6 +121,12 @@ struct Track {
     background: bool,
     /// Plays sent to the engine that have not been answered (`VoiceStarted` or `PlayFailed`).
     outstanding: u32,
+    /// Active-bank index of the pad that last started it (follow-next starts the pad after it).
+    pad: usize,
+    /// The last start played to the end of the file (no trim end), so `duration` is the file length.
+    open_end: bool,
+    /// The file length, once a start without a trim end has reported it.
+    file_duration: Option<f64>,
 }
 
 /// Throttle bookkeeping for one pad's volume saves.
@@ -200,6 +214,10 @@ pub struct Controller {
     /// Per-pad device choices waiting out their debounce, keyed like `volume_saves`.
     pending_outputs: HashMap<(usize, usize), (Option<String>, Instant)>,
     upgrade_notice_sent: bool,
+    /// The last first-stage panic stop (a second one within 2 s hard-stops).
+    panic_at: Option<Instant>,
+    /// Pads a follow-next chain started since the last user trigger (loop guard).
+    follow_visited: HashSet<usize>,
 
     midi_devices: Vec<MidiDeviceView>,
     http: PortStatus,
@@ -261,6 +279,8 @@ impl Controller {
             pending_device: None,
             pending_outputs: HashMap::new(),
             upgrade_notice_sent: false,
+            panic_at: None,
+            follow_visited: HashSet::new(),
             midi_devices: Vec::new(),
             http: PortStatus::Running,
             timer_socket: PortStatus::Running,
@@ -306,9 +326,11 @@ impl Controller {
 
     // ---- snapshots ----
 
+    /// Position and duration are relative to the trim region (engine times are absolute).
     fn pad_view(&self, pad: &Pad) -> PadView {
-        let (position, duration) =
-            pad.path.as_ref().and_then(|p| self.tracks.get(p)).map_or((0.0, 0.0), |t| (t.position, t.duration));
+        let (position, duration) = pad.path.as_ref().and_then(|p| self.tracks.get(p)).map_or((0.0, 0.0), |t| {
+            ((t.position - pad.trim_start).max(0.0), (t.duration - pad.trim_start).max(0.0))
+        });
         PadView {
             name: pad.name.clone(),
             path: pad.path.clone(),

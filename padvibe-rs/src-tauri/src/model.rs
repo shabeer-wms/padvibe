@@ -89,6 +89,17 @@ impl PadKind {
 
 pub const MAX_FADE_MS: u32 = 10_000;
 
+/// How `move_pad` treats the target pad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PadMoveMode {
+    /// Into an empty pad (no file, default `Pad <n>` name); into an occupied one it swaps.
+    Move,
+    Swap,
+    /// Duplicates the pad (sharing its library file) without its shortcut and MIDI trigger.
+    Copy,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Pad {
