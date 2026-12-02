@@ -122,3 +122,29 @@ describe('demo backend faders', () => {
     expect(volumes.every((v) => Math.abs(v * 127 - Math.round(v * 127)) < 1e-9)).toBe(true);
   });
 });
+
+describe('demo backend devices (top-bar popovers)', () => {
+  const snap = () => invoke<StateSnapshot>('get_state');
+
+  it('select_audio_device_marks_one_device_and_null_means_the_system_default', async () => {
+    await invoke('select_audio_device', { name: 'Scarlett 18i20' });
+    let s = await snap();
+    expect(s.audioDevices.filter((d) => d.isSelected).map((d) => d.name)).toEqual(['Scarlett 18i20']);
+    await invoke('select_audio_device', { name: null });
+    s = await snap();
+    expect(s.settings.selectedAudioDeviceName).toBeNull();
+    expect(s.audioDevices.some((d) => d.isSelected)).toBe(false);
+  });
+
+  it('midi_connect_then_disconnect_and_master_volume_and_theme_and_grid_columns', async () => {
+    await invoke('midi_connect', { name: 'Launchpad Mini' });
+    expect((await snap()).midiDevices.find((d) => d.connected)?.name).toBe('Launchpad Mini');
+    await invoke('midi_disconnect');
+    expect((await snap()).midiDevices.some((d) => d.connected)).toBe(false);
+    await invoke('update_master_volume', { volume: 0.25 });
+    await invoke('set_setting', { key: 'themeMode', value: 'light' });
+    await invoke('set_setting', { key: 'gridColumns', value: '8' });
+    const s = await snap();
+    expect([s.masterVolume, s.settings.themeMode, s.settings.gridColumns]).toEqual([0.25, 'light', 8]);
+  });
+});
