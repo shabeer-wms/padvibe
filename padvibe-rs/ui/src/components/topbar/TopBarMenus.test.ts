@@ -8,6 +8,7 @@ import TopBar from '../TopBar.svelte';
 
 let comp: ReturnType<typeof mount> | undefined;
 afterEach(() => {
+  window.dispatchEvent(new Event('pointerdown')); // disarm a click swallower a test left armed
   if (comp) unmount(comp);
   comp = undefined;
   document.body.innerHTML = '';
@@ -89,6 +90,62 @@ describe('top bar popover menus', () => {
     document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
     flushSync();
     expect(menu()).toBeNull();
+  });
+
+  it('an_outside_click_on_a_pad_is_swallowed_but_the_next_click_works', () => {
+    bar();
+    const pad = document.createElement('button');
+    const clicks = vi.fn();
+    pad.addEventListener('click', clicks);
+    document.body.append(pad);
+    open(btn('Settings'));
+    pad.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+    pad.click();
+    flushSync();
+    expect(menu()).toBeNull();
+    expect(clicks).not.toHaveBeenCalled();
+    pad.click();
+    expect(clicks).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['right_click', { button: 2 }],
+    ['ctrl_click', { button: 0, ctrlKey: true }],
+  ])('%s_outside_closes_without_arming_the_swallower', (_n, init) => {
+    bar();
+    const pad = document.createElement('button');
+    const clicks = vi.fn();
+    pad.addEventListener('click', clicks);
+    document.body.append(pad);
+    open(btn('Settings'));
+    pad.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, ...init }));
+    flushSync();
+    expect(menu()).toBeNull();
+    pad.click();
+    expect(clicks).toHaveBeenCalledOnce();
+  });
+
+  it('a_press_that_follows_disarms_the_swallower', () => {
+    bar();
+    const pad = document.createElement('button');
+    const clicks = vi.fn();
+    pad.addEventListener('click', clicks);
+    document.body.append(pad);
+    open(btn('Settings'));
+    pad.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+    pad.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+    pad.click();
+    expect(clicks).toHaveBeenCalledOnce();
+  });
+
+  it('pressing_another_popover_button_opens_that_popover', () => {
+    bar();
+    open(btn('Settings'));
+    const b = btn('MIDI input');
+    b.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+    b.click();
+    flushSync();
+    expect(menu()!.getAttribute('aria-label')).toBe('MIDI input');
   });
 
   it('arrow_keys_wrap_and_home_end_jump_between_the_rows', () => {

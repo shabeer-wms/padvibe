@@ -47,7 +47,17 @@
     ro.observe(el);
     const outside = (e: PointerEvent) => {
       const t = e.target as Node;
-      if (!el.contains(t) && !anchor.contains(t)) onclose();
+      if (el.contains(t) || anchor.contains(t)) return;
+      onclose();
+      // Like the context menu: the click that ends a primary press must not reach what is underneath
+      // (a pad). Another popover button is the exception: it opens its own menu. Right-clicks,
+      // Ctrl-click (macOS) and touch scrolls never click, so they must not arm it.
+      if ((t as Element).closest?.('[aria-haspopup=menu]') || e.button !== 0 || e.ctrlKey || e.isPrimary === false) return;
+      const armed = new AbortController();
+      const opts = { capture: true, once: true, signal: armed.signal };
+      window.addEventListener('click', (c) => c.stopPropagation(), opts);
+      for (const n of ['pointerdown', 'pointercancel', 'contextmenu', 'keydown'])
+        window.addEventListener(n, () => armed.abort(), opts);
     };
     const scroll = (e: Event) => {
       if (!el.contains(e.target as Node)) onclose();
