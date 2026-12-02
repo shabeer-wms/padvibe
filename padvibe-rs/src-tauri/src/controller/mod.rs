@@ -38,7 +38,7 @@ mod pads;
 mod playback;
 mod settings;
 
-pub use broadcast::{BroadcastView, InputArg, InputDeviceView, InputView, Keychain, MemorySecrets, SecretStore, StereoLevel, StreamProfileView};
+pub use broadcast::{BroadcastView, InputArg, InputDeviceView, InputView, Keychain, LogEntry, MemorySecrets, SecretStore, StereoLevel, StreamProfileView};
 pub use decks::{deck_gain, DeckLevel, DeckView, DecksView};
 pub use library::is_supported_audio;
 pub use settings::stored_buffer_frames;
@@ -266,7 +266,7 @@ impl Controller {
         let settings = storage.load_settings()?;
         let buffer_frames = settings::stored_buffer_frames(&storage);
         let decks = decks::Decks::load(&storage)?;
-        let broadcast = broadcast::Broadcast::load(&storage)?;
+        let broadcast = broadcast::Broadcast::load(&storage, clock.clone())?;
         let mut ctl = Controller {
             storage,
             engine,

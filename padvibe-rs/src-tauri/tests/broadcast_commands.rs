@@ -138,6 +138,15 @@ fn broadcast_commands_over_mock_ipc() {
     bad["bitrate"] = json!(100);
     assert!(call("stream_profile_test", json!({"profile": bad, "password": "x"})).unwrap_err().as_str().unwrap().contains("bitrate"));
 
+    // Test results are in the broadcast log (never the password); the log clears.
+    let s = call("get_state", json!({})).unwrap();
+    let log = s["broadcast"]["log"].as_array().unwrap().clone();
+    assert!(log.iter().any(|e| e["level"] == "info" && e["msg"].as_str().unwrap().contains("Connected to 127.0.0.1:")), "{log:?}");
+    assert!(log.iter().any(|e| e["level"] == "error" && e["msg"].as_str().unwrap().contains("connect failed")), "{log:?}");
+    assert!(!s.to_string().contains(PASSWORD));
+    call("broadcast_log_clear", json!({})).unwrap();
+    assert_eq!(call("get_state", json!({})).unwrap()["broadcast"]["log"], json!([]));
+
     assert_eq!(call("stream_go_live", json!({"id": 999})).unwrap_err(), json!("Invalid index"));
     call("stream_stop", json!({})).unwrap();
     call("stream_profile_delete", json!({"id": pid})).unwrap();

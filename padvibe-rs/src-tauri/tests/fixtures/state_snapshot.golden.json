@@ -129,6 +129,15 @@
     ],
     "cueDevice": null,
     "cueChannels": null,
-    "autoConnect": false
+    "autoConnect": false,
+    "kbps": 128.0,
+    "bytesSent": 192000,
+    "overruns": 0,
+    "reconnects": 0,
+    "connectedAtMs": 1764633600000,
+    "bufferMs": 0.0,
+    "log": [
+      { "t": 1764633600000, "level": "info", "msg": "Live on radio.example.test:8000/live" }
+    ]
   }
 }

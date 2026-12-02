@@ -203,6 +203,25 @@ export interface BroadcastView {
   cueDevice: string | null;
   cueChannels: [number, number] | null;
   autoConnect: boolean;
+  /** Measured send rate, 5 s moving average; 0 while not live. */
+  kbps?: number;
+  /** Since go-live, like `overruns` and `reconnects`. */
+  bytesSent?: number;
+  overruns?: number;
+  reconnects?: number;
+  /** When the current connection went live (ms since the Unix epoch). */
+  connectedAtMs?: number | null;
+  /** Program ring fill at the latest stats (once a second). */
+  bufferMs?: number;
+  /** The last 200 entries, oldest first. */
+  log?: BroadcastLogEntry[];
+}
+
+export interface BroadcastLogEntry {
+  /** ms since the Unix epoch */
+  t: number;
+  level: 'info' | 'warn' | 'error';
+  msg: string;
 }
 
 export interface DeckView {

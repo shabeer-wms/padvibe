@@ -443,6 +443,7 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         crate::commands_broadcast::stream_go_live,
         crate::commands_broadcast::stream_stop,
         crate::commands_broadcast::stream_set_title,
+        crate::commands_broadcast::broadcast_log_clear,
         crate::commands_broadcast::open_window,
     ]
 }

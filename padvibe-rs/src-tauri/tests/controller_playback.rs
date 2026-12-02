@@ -524,6 +524,7 @@ fn state_snapshot_keys_match_golden() {
         "name": "Mic", "mute": false, "toProgram": true, "monitor": false, "talkover": true}))
     .unwrap();
     r.ctl.set_input(input).unwrap();
+    r.ctl.stream_set_title("News"); // one log entry, so its keys are compared too
     r.until("devices listed", |r| !r.ctl.state_snapshot().audio_devices.is_empty());
     let got = serde_json::to_value(r.ctl.state_snapshot()).unwrap();
     let golden: Value = serde_json::from_str(include_str!("fixtures/state_snapshot.golden.json")).unwrap();

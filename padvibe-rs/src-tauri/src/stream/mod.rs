@@ -101,7 +101,7 @@ impl StreamConfig {
     }
 
     /// `host:port/mount`, for messages. Never carries credentials.
-    fn place(&self) -> String {
+    pub fn place(&self) -> String {
         format!("{}:{}{}", self.host, self.port, self.mount())
     }
 }
@@ -120,8 +120,9 @@ pub enum StreamEvent {
     /// Human-readable; never contains the password or a credentialed URL.
     Error(String),
     /// Once a second while live, and once at stop. `elapsed_s` counts from the
-    /// current connection; `bytes_sent` and `overruns` from `start`.
-    Stats { elapsed_s: u64, bytes_sent: u64, overruns: u64 },
+    /// current connection; `bytes_sent` and `overruns` from `start`. `buffered`: Program ring
+    /// fill in samples (both channels) at that moment.
+    Stats { elapsed_s: u64, bytes_sent: u64, overruns: u64, buffered: u64 },
     /// From Icecast `status-json.xsl`, every 10 s (Icecast kind only; failures are silent).
     Listeners(u32),
 }
@@ -324,9 +325,10 @@ impl Worker {
         ring
     }
 
-    fn stats(&self, since: Instant) {
+    fn stats(&self, since: Instant, ring: &rtrb::Consumer<f32>) {
         let elapsed_s = self.sleeper.now().duration_since(since).as_secs();
-        self.events.emit(StreamEvent::Stats { elapsed_s, bytes_sent: self.bytes, overruns: self.overruns });
+        let buffered = ring.slots() as u64;
+        self.events.emit(StreamEvent::Stats { elapsed_s, bytes_sent: self.bytes, overruns: self.overruns, buffered });
     }
 
     /// Moves whole stereo frames from the ring into `pcm`. A full ring means the producer is dropping.
@@ -406,7 +408,7 @@ impl Worker {
                         return Err(Fail::Retry(format!("{}: server closed the connection", self.cfg.place())));
                     }
                 }
-                _ = tick.tick() => self.stats(since),
+                _ = tick.tick() => self.stats(since, ring),
                 _ = poll.tick(), if !self.cfg.kind.harbor() => meta.listeners(self.events.clone()),
                 _ = tokio::time::sleep(POLL) => {}
             }
@@ -422,7 +424,7 @@ impl Worker {
                 self.bytes += out.len() as u64;
             }
         }
-        self.stats(since);
+        self.stats(since, ring);
         Ok(())
     }
 }

@@ -457,6 +457,7 @@ fn device_change_and_engine_restart_move_the_stream_and_shutdown_ends_it() {
     // A new main device makes a new tap: the streamer restarts on it and reconnects.
     r.ctl.select_global_device(Some(OTHER.into()));
     r.until("live on the new device", |r| r.state() == "live" && srv.sources.load(Ordering::SeqCst) == 2);
+    assert!(logged(&r, "info", "Program tap re-taken"));
     r.ctl.play_pad(0).unwrap();
     r.until("Program audio from the new device", |r| r.ctl.broadcast_view().program_peak.l > 0.1);
 
@@ -477,6 +478,108 @@ fn device_change_and_engine_restart_move_the_stream_and_shutdown_ends_it() {
     }
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+fn logged(r: &Rig, level: &str, text: &str) -> bool {
+    r.ctl.broadcast_view().log.iter().any(|e| e.level == level && e.msg.contains(text))
+}
+
+/// A source server that drops the first connection right after the login, then keeps the next.
+fn dropping_server() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for (n, sock) in l.incoming().flatten().enumerate() {
+            std::thread::spawn(move || {
+                let mut sock = sock;
+                let mut buf = [0u8; 16384];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                if n == 0 {
+                    std::thread::sleep(Duration::from_millis(300));
+                    return;
+                }
+                while sock.read(&mut buf).unwrap_or(0) > 0 {}
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn stats_and_log_follow_the_stream_and_never_hold_the_password() {
+    let (srv, port) = Server::start();
+    let mut r = rig();
+    let id = r.ctl.stream_profile_save(profile(port), Some(PASSWORD.into())).unwrap();
+    let before = now_ms();
+    r.ctl.stream_go_live(id).unwrap();
+    r.until("live", |r| r.state() == "live");
+    let at = r.ctl.broadcast_view().connected_at_ms.expect("connected");
+    assert!(at >= before && at <= now_ms(), "{at} not in {before}..now");
+
+    r.ctl.play_pad(0).unwrap();
+    r.until("a measured send rate", |r| {
+        let v = r.ctl.broadcast_view();
+        v.kbps > 0.0 && v.bytes_sent > 0
+    });
+    r.ctl.stream_set_title("Live from the studio");
+    r.ctl.stream_stop();
+    let v = r.ctl.broadcast_view();
+    assert_eq!((v.kbps, v.connected_at_ms, v.buffer_ms, v.reconnects), (0.0, None, 0.0, 0));
+    assert!(v.bytes_sent > 0, "the total stays after stop");
+    let place = format!("127.0.0.1:{port}/live");
+    for (level, text) in [
+        ("info", "Go live: Station".to_string()),
+        ("info", format!("Connecting to {place}")),
+        ("info", format!("Live on {place}")),
+        ("info", "Title: Morning Show".into()),
+        ("info", "Title: Live from the studio".into()),
+        ("info", "Stop requested".into()),
+        ("info", format!("Off air: {place}")),
+    ] {
+        assert!(logged(&r, level, &text), "{level} {text} not in {:?}", v.log);
+    }
+    assert!(v.log.iter().all(|e| e.t >= before && e.t <= now_ms()));
+    r.until("stopped", |_| srv.done.load(Ordering::SeqCst) == 1);
+
+    // A refused login: the reason is an error entry; neither password is anywhere.
+    const WRONG: &str = "hunter2-not-it";
+    r.ctl.stream_profile_save(StreamProfile { id: Some(id), ..profile(port) }, Some(WRONG.into())).unwrap();
+    r.ctl.stream_go_live(id).unwrap();
+    r.until("idle after 401", |r| r.state() == "idle" && logged(r, "error", "401"));
+    r.ctl.tick();
+    let sent = format!("{}{}", serde_json::to_string(&r.ctl.broadcast_view().log).unwrap(), everything_sent(&r));
+    assert!(!sent.contains(PASSWORD) && !sent.contains(WRONG));
+
+    r.ctl.broadcast_log_clear();
+    assert!(r.ctl.broadcast_view().log.is_empty());
+}
+
+#[test]
+fn a_dropped_connection_counts_a_reconnect() {
+    let port = dropping_server();
+    let mut r = rig();
+    let id = r.ctl.stream_profile_save(profile(port), Some(PASSWORD.into())).unwrap();
+    r.ctl.stream_go_live(id).unwrap();
+    r.until("live again after a drop", |r| r.state() == "live" && r.ctl.broadcast_view().reconnects == 1);
+    assert!(logged(&r, "warn", &format!("Reconnecting to 127.0.0.1:{port}/live")));
+    assert!(logged(&r, "error", "server closed the connection"));
+    r.ctl.stream_stop();
+}
+
+#[test]
+fn the_log_keeps_the_last_200_entries() {
+    let mut r = rig();
+    for n in 0..250 {
+        r.ctl.stream_set_title(&format!("T{n}"));
+    }
+    let log = r.ctl.broadcast_view().log;
+    assert_eq!(log.len(), 200);
+    assert_eq!((log[0].msg.as_str(), log[199].msg.as_str()), ("Title: T50", "Title: T249"));
+}
+
 #[test]
 fn auto_connect_goes_live_with_the_last_profile_at_launch() {
     let (srv, port) = Server::start();
@@ -487,6 +590,7 @@ fn auto_connect_goes_live_with_the_last_profile_at_launch() {
     r.ctl.set_setting("autoConnect", "true").unwrap();
     r.ctl.auto_connect();
     assert!(r.em.notices.lock().unwrap().iter().any(|n| n.contains("Auto-connect failed")), "no profile went live yet");
+    assert!(logged(&r, "error", "Auto-connect failed"));
     r.ctl.stream_go_live(id).unwrap();
     r.until("live", |r| r.state() == "live");
     r.ctl.stream_stop();
@@ -496,5 +600,6 @@ fn auto_connect_goes_live_with_the_last_profile_at_launch() {
     assert!(r.ctl.broadcast_view().auto_connect);
     r.ctl.auto_connect();
     r.until("live at launch", |r| r.state() == "live" && srv.sources.load(Ordering::SeqCst) == 2);
+    assert!(logged(&r, "info", &format!("Auto-connect: going live with profile {id}")));
     r.ctl.stream_stop();
 }

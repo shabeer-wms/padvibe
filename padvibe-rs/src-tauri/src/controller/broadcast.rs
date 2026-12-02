@@ -3,6 +3,7 @@
 //! now-playing title. Streamer events arrive on a channel and are applied in `tick`; nothing
 //! here waits on the network (a stop finishes on its own thread and hands the tap back).
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use crossbeam_channel::{unbounded, Sender};
@@ -19,6 +20,10 @@ const DUCK_DB: f64 = -12.0;
 /// The profile `autoConnect` goes live with: the last one that went live.
 const LAST_PROFILE_KEY: &str = "streamProfileId";
 const NO_PASSWORD: &str = "No password saved for this profile. Enter it and save the profile";
+/// Entries kept in the broadcast log.
+const LOG_MAX: usize = 200;
+/// The send rate is averaged over this window.
+const RATE_WINDOW: Duration = Duration::from_secs(5);
 
 // ---- secrets ----
 
@@ -131,6 +136,27 @@ pub struct BroadcastView {
     pub cue_device: Option<String>,
     pub cue_channels: Option<[u32; 2]>,
     pub auto_connect: bool,
+    /// Measured send rate, averaged over the last 5 s; 0 while not live.
+    pub kbps: f64,
+    /// Since go-live (kept after stop until the next go-live), like `overruns` and `reconnects`.
+    pub bytes_sent: u64,
+    pub overruns: u64,
+    pub reconnects: u32,
+    /// When the current connection went live (ms since the Unix epoch).
+    pub connected_at_ms: Option<u64>,
+    /// Program ring fill at the latest stats (once a second; the streamer drains it every 10 ms).
+    pub buffer_ms: f64,
+    /// The last 200 entries, oldest first. Never holds a password.
+    pub log: VecDeque<LogEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LogEntry {
+    /// ms since the Unix epoch.
+    pub t: u64,
+    /// `info`, `warn` or `error`.
+    pub level: &'static str,
+    pub msg: String,
 }
 
 /// `set_input`'s argument (the UI's `InputConfig`): `id` None creates; the volume is kept.
@@ -210,6 +236,22 @@ pub(super) struct Broadcast {
     input_meters: Vec<InputInfo>,
     last_sent: Option<BroadcastView>,
     last_emit: Option<Instant>,
+
+    /// Log times: the wall clock at load, moved on by the injected clock.
+    clock: Arc<dyn Clock>,
+    epoch: (Instant, u64),
+    log: VecDeque<LogEntry>,
+    /// Totals since go-live; `stream_*` are the current streamer's own counts (from its start).
+    bytes_sent: u64,
+    overruns: u64,
+    stream_bytes: u64,
+    stream_overruns: u64,
+    /// (time, `bytes_sent`) at each stats event inside `RATE_WINDOW`.
+    rate: VecDeque<(Instant, u64)>,
+    reconnects: u32,
+    connected_at_ms: Option<u64>,
+    /// Program ring fill in samples (both channels).
+    buffered: u64,
 }
 
 fn parse_pair(v: &str) -> Option<[u32; 2]> {
@@ -219,7 +261,7 @@ fn parse_pair(v: &str) -> Option<[u32; 2]> {
 }
 
 impl Broadcast {
-    pub(super) fn load(storage: &Storage) -> Result<Broadcast, StorageError> {
+    pub(super) fn load(storage: &Storage, clock: Arc<dyn Clock>) -> Result<Broadcast, StorageError> {
         let get = |k: &str| storage.get_setting(k).ok().flatten();
         let num = |k: &str| get(k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
         let (tx, rx) = unbounded();
@@ -250,7 +292,59 @@ impl Broadcast {
             input_meters: Vec::new(),
             last_sent: None,
             last_emit: None,
+            epoch: (clock.now(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)),
+            clock,
+            log: VecDeque::new(),
+            bytes_sent: 0,
+            overruns: 0,
+            stream_bytes: 0,
+            stream_overruns: 0,
+            rate: VecDeque::new(),
+            reconnects: 0,
+            connected_at_ms: None,
+            buffered: 0,
         })
+    }
+
+    fn wall_ms(&self) -> u64 {
+        self.epoch.1 + self.clock.now().saturating_duration_since(self.epoch.0).as_millis() as u64
+    }
+
+    /// Callers never pass a password: messages carry `host:port/mount` at most.
+    fn log(&mut self, level: &'static str, msg: String) {
+        if self.log.len() == LOG_MAX {
+            self.log.pop_front();
+        }
+        let t = self.wall_ms();
+        self.log.push_back(LogEntry { t, level, msg });
+    }
+
+    fn place(&self) -> String {
+        self.live.as_ref().map_or_else(String::new, |l| l.cfg.place())
+    }
+
+    /// Every state change goes through here (logged; `live` must still be set for `Idle`).
+    fn set_state(&mut self, s: StreamState) {
+        if s == self.state {
+            return;
+        }
+        let place = self.place();
+        let (level, msg) = match s {
+            StreamState::Connecting => ("info", format!("Connecting to {place}")),
+            StreamState::Live => ("info", format!("Live on {place}")),
+            StreamState::Reconnecting => ("warn", format!("Reconnecting to {place}")),
+            StreamState::Idle => ("info", format!("Off air: {place}")),
+        };
+        self.log(level, msg);
+        if s == StreamState::Reconnecting {
+            self.reconnects += 1;
+        }
+        self.connected_at_ms = (s == StreamState::Live).then(|| self.wall_ms());
+        if s != StreamState::Live {
+            self.rate.clear();
+            self.buffered = 0;
+        }
+        self.state = s;
     }
 
     fn title(&self) -> String {
@@ -372,6 +466,9 @@ impl Controller {
     /// one is held or wanted (the old engine's ring is dead).
     pub(super) fn apply_broadcast_to_engine(&mut self) {
         let b = &mut self.broadcast;
+        if b.streamer.is_some() {
+            b.log("info", "Engine restarted: the stream moves to the new Program tap".into());
+        }
         self.engine.set_program_volume(gain(b.program_volume));
         self.engine.set_duck_db(b.duck_db as f32);
         for i in &b.inputs {
@@ -390,6 +487,9 @@ impl Controller {
     pub(super) fn program_tap_ready(&mut self) {
         let Some((c, rate)) = self.engine.program_tap() else { return };
         let b = &mut self.broadcast;
+        if b.streamer.is_some() {
+            b.log("info", format!("Program tap re-taken at {rate} Hz: the stream restarts"));
+        }
         b.tap_gen += 1;
         b.stop_streamer();
         b.tap = Some(c);
@@ -413,6 +513,7 @@ impl Controller {
         }
         let consumer = b.tap.take().expect("checked above");
         b.stream_gen += 1;
+        (b.stream_bytes, b.stream_overruns) = (0, 0);
         let mut s = Streamer::new();
         s.set_title(b.title());
         let events = Arc::new(Fwd { gen: b.stream_gen, tx: b.tx.clone() });
@@ -420,9 +521,10 @@ impl Controller {
             Ok(()) => b.streamer = Some(s),
             Err(e) => {
                 b.tap = Some(e.consumer);
+                b.log("error", e.message.clone());
                 b.error = Some(e.message);
+                b.set_state(StreamState::Idle);
                 b.live = None;
-                b.state = StreamState::Idle;
             }
         }
         self.dirty = true;
@@ -593,6 +695,15 @@ impl Controller {
     /// Explicit only (or `autoConnect` at launch). Fails at once on a bad profile or a missing
     /// password; connection trouble shows up as `broadcast.error` while it retries.
     pub fn stream_go_live(&mut self, id: i64) -> CtlResult {
+        let r = self.go_live(id);
+        if let Err(e) = &r {
+            self.broadcast.log("error", format!("Go live failed: {e}"));
+            self.dirty = true;
+        }
+        r
+    }
+
+    fn go_live(&mut self, id: i64) -> CtlResult {
         if self.broadcast.live.is_some() {
             return Err(CtlError::Broadcast("Already on air. Stop the stream first".into()));
         }
@@ -601,11 +712,14 @@ impl Controller {
         cfg.validate().map_err(CtlError::Broadcast)?;
         let password = self.broadcast.password(row)?.ok_or_else(|| CtlError::Broadcast(NO_PASSWORD.into()))?;
         self.saved("settings", self.storage.set_setting(LAST_PROFILE_KEY, &id.to_string()));
+        let name = row.profile.name.clone();
         let b = &mut self.broadcast;
+        b.log("info", format!("Go live: {name}"));
         b.live = Some(Live { id, cfg, password });
-        b.state = StreamState::Connecting;
+        b.set_state(StreamState::Connecting);
         b.error = None;
         b.reset_live_stats();
+        (b.bytes_sent, b.overruns, b.reconnects) = (0, 0, 0);
         self.try_start_stream();
         self.dirty = true;
         Ok(())
@@ -614,27 +728,34 @@ impl Controller {
     /// Off air. The encoder flushes on its own thread.
     pub fn stream_stop(&mut self) {
         let b = &mut self.broadcast;
+        b.log("info", "Stop requested".into());
+        b.set_state(StreamState::Idle);
         b.live = None;
         b.stop_streamer();
-        b.state = StreamState::Idle;
         b.reset_live_stats();
         self.dirty = true;
     }
 
     /// Manual now-playing title; empty goes back to the automatic one.
     pub fn stream_set_title(&mut self, text: &str) {
+        let old = self.broadcast.title();
         self.broadcast.manual_title = text.trim().to_string();
-        self.push_title();
+        self.push_title(old);
     }
 
     /// The automatic title: the last started pad (or deck track).
     pub(crate) fn set_now_playing(&mut self, name: &str) {
+        let old = self.broadcast.title();
         self.broadcast.auto_title = name.to_string();
-        self.push_title();
+        self.push_title(old);
     }
 
-    fn push_title(&mut self) {
-        let b = &self.broadcast;
+    fn push_title(&mut self, old: String) {
+        let b = &mut self.broadcast;
+        let t = b.title();
+        if t != old {
+            b.log("info", if t.is_empty() { "Title cleared".into() } else { format!("Title: {t}") });
+        }
         if let Some(s) = &b.streamer {
             s.set_title(b.title());
         }
@@ -648,13 +769,32 @@ impl Controller {
         }
         let id = self.storage.get_setting(LAST_PROFILE_KEY).ok().flatten().and_then(|v| v.parse().ok());
         let r = match id {
-            Some(id) => self.stream_go_live(id),
+            Some(id) => {
+                self.broadcast.log("info", format!("Auto-connect: going live with profile {id}"));
+                self.stream_go_live(id)
+            }
             None => Err(CtlError::Broadcast("No stream profile has gone live yet".into())),
         };
         if let Err(e) = r {
             tracing::warn!(error = %e, "auto-connect failed");
+            self.broadcast.log("error", format!("Auto-connect failed: {e}"));
             self.emitter.notice(&format!("Auto-connect failed: {e}"));
         }
+    }
+
+    /// A `stream_profile_test` result (the probe runs outside the controller lock).
+    pub fn stream_profile_tested(&mut self, name: &str, result: &Result<String, String>) {
+        let (level, msg) = match result {
+            Ok(m) => ("info", format!("Test {name}: {m}")),
+            Err(e) => ("error", format!("Test {name} failed: {e}")),
+        };
+        self.broadcast.log(level, msg);
+        self.dirty = true;
+    }
+
+    pub fn broadcast_log_clear(&mut self) {
+        self.broadcast.log.clear();
+        self.dirty = true;
     }
 
     // ---- settings ----
@@ -705,6 +845,18 @@ impl Controller {
         self.broadcast.program_peak = peak;
         if self.broadcast.input_meters != inputs {
             if self.broadcast.input_meters.iter().map(|i| i.ok).ne(inputs.iter().map(|i| i.ok)) {
+                let b = &mut self.broadcast;
+                for m in inputs {
+                    if m.ok == b.input_meters.iter().find(|o| o.id == m.id).is_some_and(|o| o.ok) {
+                        continue;
+                    }
+                    let name = b.inputs.iter().find(|i| i.id as u64 == m.id).map_or_else(|| m.id.to_string(), |i| i.name.clone());
+                    if m.ok {
+                        b.log("info", format!("Input {name}: device ok"));
+                    } else {
+                        b.log("warn", format!("Input {name}: device lost"));
+                    }
+                }
                 self.dirty = true;
             }
             self.broadcast.input_meters = inputs.to_vec();
@@ -741,7 +893,7 @@ impl Controller {
             Msg::Stream(gen, _) if gen != b.stream_gen => {}
             Msg::Stream(_, ev) => match ev {
                 StreamEvent::State(s) => {
-                    b.state = s;
+                    b.set_state(s);
                     if s == StreamState::Live {
                         b.error = None;
                     }
@@ -757,10 +909,26 @@ impl Controller {
                 }
                 StreamEvent::Error(msg) => {
                     tracing::warn!(error = %msg, "stream");
+                    b.log("error", msg.clone());
                     b.error = Some(msg);
                     self.dirty = true;
                 }
-                StreamEvent::Stats { elapsed_s, .. } => b.elapsed_s = elapsed_s,
+                StreamEvent::Stats { elapsed_s, bytes_sent, overruns, buffered } => {
+                    b.elapsed_s = elapsed_s;
+                    b.bytes_sent += bytes_sent.saturating_sub(b.stream_bytes);
+                    b.stream_bytes = bytes_sent;
+                    if overruns > b.stream_overruns {
+                        b.overruns += overruns - b.stream_overruns;
+                        b.stream_overruns = overruns;
+                        b.log("warn", format!("Program buffer overrun ({} so far)", b.overruns));
+                    }
+                    b.buffered = buffered;
+                    let now = b.clock.now();
+                    b.rate.push_back((now, b.bytes_sent));
+                    while b.rate.front().is_some_and(|&(t, _)| now.saturating_duration_since(t) > RATE_WINDOW) {
+                        b.rate.pop_front();
+                    }
+                }
                 StreamEvent::Listeners(n) => b.listeners = Some(n),
             },
         }
@@ -806,13 +974,42 @@ impl Controller {
             cue_device: b.cue_device.clone(),
             cue_channels: b.cue_channels,
             auto_connect: b.auto_connect,
+            kbps: kbps(&b.rate),
+            bytes_sent: b.bytes_sent,
+            overruns: b.overruns,
+            reconnects: b.reconnects,
+            connected_at_ms: b.connected_at_ms,
+            buffer_ms: if b.tap_rate > 0 { b.buffered as f64 / 2.0 * 1000.0 / b.tap_rate as f64 } else { 0.0 },
+            // ponytail: cloned on every view (<=30 Hz, 200 short entries); send deltas if it shows.
+            log: b.log.clone(),
         }
+    }
+}
+
+/// kbit/s between the oldest and newest (time, total bytes) samples.
+fn kbps(rate: &VecDeque<(Instant, u64)>) -> f64 {
+    match (rate.front(), rate.back()) {
+        (Some(&(t0, b0)), Some(&(t1, b1))) if t1 > t0 => b1.saturating_sub(b0) as f64 * 8.0 / 1000.0 / (t1 - t0).as_secs_f64(),
+        _ => 0.0,
     }
 }
 
 #[cfg(test)]
 mod host_tests {
-    use super::clean_host;
+    use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
+
+    use super::{clean_host, kbps};
+
+    #[test]
+    fn kbps_averages_the_window() {
+        let t = Instant::now();
+        let s = |secs: u64, bytes: u64| (t + Duration::from_secs(secs), bytes);
+        assert_eq!(kbps(&VecDeque::new()), 0.0);
+        assert_eq!(kbps(&VecDeque::from([s(0, 1000)])), 0.0, "one sample is no rate");
+        // 16000 bytes/s for 4 s = 128 kbit/s.
+        assert_eq!(kbps(&VecDeque::from([s(1, 16_000), s(3, 48_000), s(5, 80_000)])), 128.0);
+    }
 
     #[test]
     fn strips_scheme_port_and_path() {

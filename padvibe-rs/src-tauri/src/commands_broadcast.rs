@@ -58,11 +58,13 @@ pub fn stream_profile_delete(core: Shared<'_>, id: i64) -> Res {
 }
 
 /// Validates, then connects and logs in without sending audio. The network part runs with the
-/// controller unlocked; the error is the reason, shown verbatim.
+/// controller unlocked; the error is the reason, shown verbatim. The result goes to the log.
 #[tauri::command]
 pub async fn stream_profile_test(core: Shared<'_>, profile: StreamProfile, password: Option<String>) -> Res<String> {
     let (cfg, password) = ctl(&core, |c| c.stream_profile_target(&profile, password))?;
-    crate::stream::probe(&cfg, &password).await
+    let r = crate::stream::probe(&cfg, &password).await;
+    core.with(|c| c.stream_profile_tested(&profile.name, &r))?;
+    r
 }
 
 #[tauri::command(async)]
@@ -78,6 +80,12 @@ pub fn stream_stop(core: Shared<'_>) -> Res {
 #[tauri::command(async)]
 pub fn stream_set_title(core: Shared<'_>, text: String) -> Res {
     core.with(|c| c.stream_set_title(&text))
+}
+
+/// Empties the broadcast log (the UI copies it client side).
+#[tauri::command(async)]
+pub fn broadcast_log_clear(core: Shared<'_>) -> Res {
+    core.with(|c| c.broadcast_log_clear())
 }
 
 /// `broadcast` or `decks`: created if missing, otherwise shown and focused.
