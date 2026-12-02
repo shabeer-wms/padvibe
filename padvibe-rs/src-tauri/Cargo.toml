@@ -53,3 +53,11 @@ tempfile = "=3.27.0"
 hound = "=3.5.1"
 tauri = { version = "=2.13.0", features = ["test"] }
 tokio = { version = "=1.54.1", features = ["test-util", "io-util"] }
+
+# Debug builds decode, resample and encode audio far too slowly unoptimised (a 30 s file took over
+# 2 s to start). Dependencies at full speed, our own code lightly optimised, debug info kept.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1
