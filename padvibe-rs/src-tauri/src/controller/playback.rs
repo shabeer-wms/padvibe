@@ -221,9 +221,12 @@ impl Controller {
         self.saved("a fader", self.storage.save_fader(f));
     }
 
-    /// Persists every throttled volume now (the app calls this on shutdown).
+    /// Persists every throttled volume and applies every debounced device choice now (the app
+    /// calls this on shutdown).
     pub fn flush_pending(&mut self) {
-        self.flush_volume_saves(self.clock.now(), true);
+        let now = self.clock.now();
+        self.flush_volume_saves(now, true);
+        self.apply_device_changes(now, true);
     }
 
     /// Plays the engine will never answer (it died or failed) must not keep a later start waiting.
@@ -321,7 +324,7 @@ impl Controller {
         let now = self.clock.now();
         self.expire_starts(now);
         self.flush_volume_saves(now, false);
-        self.apply_device_changes(now);
+        self.apply_device_changes(now, false);
         self.refresh_from_engine();
         self.flush(now);
     }

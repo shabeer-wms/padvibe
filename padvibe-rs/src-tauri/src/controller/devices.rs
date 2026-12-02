@@ -18,9 +18,11 @@ impl Controller {
     }
 
     /// The device for pads that follow the default (None: the system default). Applied by
-    /// `tick` once no other choice came for 400 ms.
+    /// `tick` once no other choice came for 400 ms. Choosing the current device does nothing
+    /// (and cancels a pending change).
     pub fn select_global_device(&mut self, name: Option<String>) {
-        self.pending_device = Some((name, self.clock.now()));
+        self.pending_device =
+            (name != self.settings.selected_audio_device_name).then(|| (name, self.clock.now()));
     }
 
     /// Same device: the channels apply now. Another device: applied by `tick` once no other
@@ -38,9 +40,10 @@ impl Controller {
         Ok(())
     }
 
-    pub(super) fn apply_device_changes(&mut self, now: Instant) {
+    /// Applies the debounced choices that are due (all of them when `force`).
+    pub(super) fn apply_device_changes(&mut self, now: Instant, force: bool) {
         if let Some((name, at)) = self.pending_device.clone() {
-            if now.saturating_duration_since(at) >= GLOBAL_DEVICE_DEBOUNCE {
+            if force || now.saturating_duration_since(at) >= GLOBAL_DEVICE_DEBOUNCE {
                 self.pending_device = None;
                 self.apply_global_device(name);
             }
@@ -48,7 +51,7 @@ impl Controller {
         let due: Vec<_> = self
             .pending_outputs
             .iter()
-            .filter(|(_, (_, at))| now.saturating_duration_since(*at) >= PAD_DEVICE_DEBOUNCE)
+            .filter(|(_, (_, at))| force || now.saturating_duration_since(*at) >= PAD_DEVICE_DEBOUNCE)
             .map(|(k, (d, _))| (*k, d.clone()))
             .collect();
         for ((bank, i), device) in due {

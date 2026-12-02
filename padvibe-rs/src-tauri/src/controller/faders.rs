@@ -2,6 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::pads::clean_name;
 use super::*;
 
 impl Controller {
@@ -19,15 +20,18 @@ impl Controller {
     }
 
     /// Returns the new fader's id; it starts at unity.
-    pub fn add_fader(&mut self, name: String) -> String {
+    pub fn add_fader(&mut self, name: String) -> CtlResult<String> {
+        let name = clean_name(name)?;
         let id = self.new_id();
         self.faders.push(Fader { id: id.clone(), name, volume: 1.0, midi_cc: None });
         self.save_fader(&id);
         self.dirty = true;
-        id
+        Ok(id)
     }
 
     pub fn rename_fader(&mut self, id: &str, name: String) -> CtlResult {
+        self.fader_mut(id)?;
+        let name = clean_name(name)?;
         self.fader_mut(id)?.name = name;
         self.save_fader(id);
         self.dirty = true;

@@ -58,6 +58,8 @@ pub enum CtlError {
     ShortcutTaken { key: String, pad: String },
     LastPad,
     LastBank,
+    /// A pad, bank or fader name that is empty after trimming.
+    EmptyName,
 }
 
 impl std::fmt::Display for CtlError {
@@ -70,6 +72,7 @@ impl std::fmt::Display for CtlError {
             CtlError::ShortcutTaken { key, pad } => write!(f, "Key {key} is already used by {pad}"),
             CtlError::LastPad => f.write_str("A bank keeps at least one pad"),
             CtlError::LastBank => f.write_str("The last bank cannot be deleted"),
+            CtlError::EmptyName => f.write_str("Name cannot be empty"),
         }
     }
 }
@@ -176,6 +179,8 @@ pub struct Controller {
     volume_saves: HashMap<(usize, usize), VolumeSave>,
     fader_saves: HashMap<String, VolumeSave>,
     library: Option<Library>,
+    /// Outside path -> its library copy, so sanitize copies a file in once per run of the app.
+    imported: HashMap<String, String>,
     /// A global device choice waiting out its debounce.
     pending_device: Option<(Option<String>, Instant)>,
     /// Per-pad device choices waiting out their debounce, keyed like `volume_saves`.
@@ -235,6 +240,7 @@ impl Controller {
             volume_saves: HashMap::new(),
             fader_saves: HashMap::new(),
             library: None,
+            imported: HashMap::new(),
             pending_device: None,
             pending_outputs: HashMap::new(),
             upgrade_notice_sent: false,

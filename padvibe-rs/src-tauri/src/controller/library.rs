@@ -22,6 +22,11 @@ impl Controller {
 
     /// Validates mp3/wav/ogg/flac, copies the file into the library (a library file is used in
     /// place) and frees the replaced file if no pad uses it any more.
+    ///
+    /// Contract for the app shell: call `Library::import` BEFORE taking the controller lock and
+    /// pass the returned library path, so a large copy never blocks other commands; the copy made
+    /// here is only a fallback. `sanitize_current_bank` still copies under the lock, but only for
+    /// old out-of-library paths, once per path.
     pub fn assign_file(&mut self, i: usize, src: &Path) -> CtlResult {
         self.pad(i)?;
         let name = file_name(&path_string(src));
@@ -45,7 +50,9 @@ impl Controller {
     pub fn clear_pad(&mut self, i: usize) -> CtlResult {
         self.stop_pad(i)?;
         let old = self.groups[self.active].pads[i].path.clone();
-        self.edit_pad(i, |p| *p = Pad { name: std::mem::take(&mut p.name), color: p.color, ..Pad::default() })?;
+        self.edit_pad(i, |p| {
+            *p = Pad { name: std::mem::take(&mut p.name), color: p.color, is_background: p.is_background, ..Pad::default() }
+        })?;
         if let Some(old) = old {
             self.release(&old);
         }
@@ -83,7 +90,7 @@ impl Controller {
     /// a file outside the library is copied in. Runs on load and on tab switch.
     pub fn sanitize_current_bank(&mut self) {
         let Some(lib) = &self.library else { return };
-        let mut copied: HashMap<String, String> = HashMap::new();
+        let copied = &mut self.imported;
         let mut changed = Vec::new();
         for (i, pad) in self.groups[self.active].pads.iter().enumerate() {
             let Some(old) = &pad.path else { continue };
@@ -91,14 +98,21 @@ impl Controller {
             let new = if !p.exists() {
                 lib.relocate(p).map(|n| path_string(&n))
             } else if !lib.is_inside(p) {
-                let n = copied.entry(old.clone()).or_insert_with(|| match lib.import(p) {
-                    Ok(n) => path_string(&n),
-                    Err(e) => {
-                        tracing::warn!(error = %e, path = %old, "copy into the library failed; keeping the original");
-                        old.clone()
-                    }
-                });
-                Some(n.clone())
+                // A copy made earlier (for another bank) is reused while it still exists.
+                match copied.get(old).filter(|c| Path::new(c).is_file()) {
+                    Some(c) => Some(c.clone()),
+                    None => match lib.import(p) {
+                        Ok(n) => {
+                            let n = path_string(&n);
+                            copied.insert(old.clone(), n.clone());
+                            Some(n)
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, path = %old, "copy into the library failed; keeping the original");
+                            Some(old.clone())
+                        }
+                    },
+                }
             } else {
                 continue;
             };

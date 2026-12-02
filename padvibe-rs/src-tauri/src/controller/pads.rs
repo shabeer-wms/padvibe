@@ -3,6 +3,18 @@
 use super::*;
 use crate::model::FilterType;
 
+/// Longest pad, bank or fader name, in characters.
+const MAX_NAME: usize = 120;
+
+/// Trimmed and capped at `MAX_NAME` characters; empty is an error.
+pub(super) fn clean_name(name: String) -> CtlResult<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(CtlError::EmptyName);
+    }
+    Ok(name.chars().take(MAX_NAME).collect())
+}
+
 impl Controller {
     /// Edits pad `i` of the active bank, saves it and marks the state dirty; returns the result.
     pub(super) fn edit_pad(&mut self, i: usize, f: impl FnOnce(&mut Pad)) -> CtlResult<Pad> {
@@ -15,6 +27,8 @@ impl Controller {
     }
 
     pub fn rename_pad(&mut self, i: usize, name: String) -> CtlResult {
+        self.pad(i)?;
+        let name = clean_name(name)?;
         self.edit_pad(i, |p| p.name = name).map(drop)
     }
 

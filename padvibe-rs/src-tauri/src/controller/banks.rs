@@ -1,19 +1,22 @@
 //! Banks (tabs): add, rename, delete.
 
+use super::pads::clean_name;
 use super::*;
 
 impl Controller {
     /// A new bank of 20 empty pads, shown at once.
-    pub fn add_bank(&mut self, name: String) {
+    pub fn add_bank(&mut self, name: String) -> CtlResult {
+        let name = clean_name(name)?;
         let g = PadGroup { id: self.new_id(), name, pads: (1..=20).map(Pad::empty).collect() };
         self.groups.push(g);
         let i = self.groups.len() - 1;
         self.save_group(i);
-        self.switch_tab(i).expect("the new bank exists");
+        self.switch_tab(i)
     }
 
     pub fn rename_bank(&mut self, i: usize, name: String) -> CtlResult {
-        self.groups.get_mut(i).ok_or(CtlError::InvalidIndex)?.name = name;
+        self.groups.get(i).ok_or(CtlError::InvalidIndex)?;
+        self.groups[i].name = clean_name(name)?;
         self.save_group(i);
         self.dirty = true;
         Ok(())

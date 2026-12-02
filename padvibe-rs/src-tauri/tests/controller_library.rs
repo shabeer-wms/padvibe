@@ -349,7 +349,7 @@ fn shortcut_unique_per_bank_only() {
     r.ctl.set_pad_shortcut(0, Some("r".into())).unwrap(); // the same pad again is fine
     assert_eq!(r.saved_pad(0, 0).keyboard_shortcut.as_deref(), Some("R"));
 
-    r.ctl.add_bank("Two".into());
+    r.ctl.add_bank("Two".into()).unwrap();
     r.ctl.set_pad_shortcut(0, Some("r".into())).unwrap();
     r.ctl.switch_tab(0).unwrap();
     r.ctl.set_pad_shortcut(0, None).unwrap();
@@ -409,7 +409,7 @@ fn bad_indexes_are_errors_not_panics() {
         assert_eq!(r.ctl.rename_bank(i, "x".into()), Err(CtlError::InvalidIndex));
         assert_eq!(r.ctl.delete_bank(i), Err(CtlError::LastBank));
     }
-    r.ctl.add_bank("Two".into());
+    r.ctl.add_bank("Two".into()).unwrap();
     assert_eq!(r.ctl.delete_bank(2), Err(CtlError::InvalidIndex));
     for id in ["nope", ""] {
         assert_eq!(r.ctl.rename_fader(id, "x".into()), Err(CtlError::InvalidIndex));
@@ -424,9 +424,9 @@ fn bad_indexes_are_errors_not_panics() {
 #[test]
 fn add_rename_and_midi_map_a_fader() {
     let mut r = rig();
-    let id = r.ctl.add_fader("Music".into());
+    let id = r.ctl.add_fader("Music".into()).unwrap();
     assert!(id.parse::<u128>().is_ok(), "epoch-ms id, got {id}");
-    let other = r.ctl.add_fader("Fx".into());
+    let other = r.ctl.add_fader("Fx".into()).unwrap();
     assert_ne!(id, other);
     r.ctl.rename_fader(&id, "Músic".into()).unwrap();
     r.ctl.set_fader_midi(&id, Some(7)).unwrap();
@@ -440,8 +440,8 @@ fn add_rename_and_midi_map_a_fader() {
 #[test]
 fn fader_move_overwrites_linked_pads_in_all_banks_and_persists() {
     let mut r = rig();
-    let id = r.ctl.add_fader("Music".into());
-    r.ctl.add_bank("Two".into());
+    let id = r.ctl.add_fader("Music".into()).unwrap();
+    r.ctl.add_bank("Two".into()).unwrap();
     r.ctl.assign_pad_fader(0, Some(id.clone())).unwrap();
     r.ctl.switch_tab(0).unwrap();
     r.ms(200);
@@ -488,7 +488,7 @@ fn fader_move_overwrites_linked_pads_in_all_banks_and_persists() {
 #[test]
 fn delete_fader_unlinks_but_keeps_volume() {
     let mut r = rig();
-    let id = r.ctl.add_fader("Music".into());
+    let id = r.ctl.add_fader("Music".into()).unwrap();
     r.ctl.assign_pad_fader(0, Some(id.clone())).unwrap();
     r.ctl.update_fader_volume(0, 0.6).unwrap();
     r.ctl.delete_fader(&id).unwrap();
@@ -505,7 +505,7 @@ fn delete_fader_unlinks_but_keeps_volume() {
 #[test]
 fn assign_to_fader_takes_fader_volume() {
     let mut r = rig();
-    let id = r.ctl.add_fader("Music".into());
+    let id = r.ctl.add_fader("Music".into()).unwrap();
     r.ctl.update_fader_volume(0, 0.3).unwrap();
     r.ctl.assign_pad_fader(4, Some(id.clone())).unwrap();
     assert_eq!(r.pad(4).volume, 0.3);
@@ -522,7 +522,7 @@ fn assign_to_fader_takes_fader_volume() {
 fn add_and_rename_bank() {
     let mut r = rig();
     assert_eq!((r.snap().banks[0].id.as_str(), r.snap().banks[0].name.as_str()), ("default", "Default"));
-    r.ctl.add_bank("ടാബ് Two".into());
+    r.ctl.add_bank("ടാബ് Two".into()).unwrap();
     let s = r.snap();
     assert_eq!(s.active_bank, 1, "a new bank is shown");
     assert_eq!(s.banks[1].name, "ടാബ് Two");
@@ -546,11 +546,11 @@ fn last_bank_cannot_be_deleted() {
 fn delete_bank_removes_its_library_copies() {
     let mut r = rig();
     r.assign(0, "a.wav");
-    r.ctl.add_bank("Two".into());
+    r.ctl.add_bank("Two".into()).unwrap();
     r.assign(0, "b.wav");
     let shared = r.lib("a.wav");
     r.ctl.assign_file(1, &shared).unwrap();
-    r.ctl.add_bank("Three".into());
+    r.ctl.add_bank("Three".into()).unwrap();
     r.ctl.switch_tab(1).unwrap();
     r.ctl.delete_bank(1).unwrap();
     assert!(!r.lib("b.wav").exists());
@@ -655,7 +655,7 @@ fn upgraded_pads_with_reset_devices_emit_one_notice() {
 #[test]
 fn pending_pad_device_follows_its_pad_when_pads_or_banks_go() {
     let mut r = rig();
-    r.ctl.add_bank("Two".into());
+    r.ctl.add_bank("Two".into()).unwrap();
     r.ctl.set_pad_output(3, Some(DEV2.into()), None).unwrap();
     r.ctl.set_pad_output(1, Some(DEV2.into()), None).unwrap();
     r.ctl.remove_pad(1).unwrap(); // its own pending change goes with it
@@ -675,11 +675,131 @@ fn pending_pad_device_follows_its_pad_when_pads_or_banks_go() {
 fn bank_order_survives_deletes_then_renames() {
     let mut r = rig();
     for name in ["B", "C", "D", "E"] {
-        r.ctl.add_bank(name.into());
+        r.ctl.add_bank(name.into()).unwrap();
     }
     r.ctl.delete_bank(0).unwrap();
     r.ctl.delete_bank(0).unwrap();
     r.ctl.rename_bank(2, "E2".into()).unwrap();
     let names: Vec<_> = r.reopen().0.iter().map(|g| g.name.clone()).collect();
     assert_eq!(names, ["C", "D", "E2"]);
+}
+
+// ---- fix round 1 ----
+
+#[test]
+fn clear_keeps_a_background_pad_in_the_background() {
+    let mut r = rig();
+    for i in [0, 1] {
+        r.assign(i, "a.wav");
+        r.ctl.set_pad_shortcut(i, Some(["A", "B"][i].into())).unwrap();
+    }
+    r.ctl.set_pad_background(0, true).unwrap();
+    r.ctl.clear_pad(0).unwrap();
+    r.ctl.clear_pad(1).unwrap();
+    for (i, bg) in [(0, true), (1, false)] {
+        let p = r.pad(i);
+        assert_eq!((p.is_background, p.keyboard_shortcut, p.path), (bg, None, None));
+        let s = r.saved_pad(0, i);
+        assert_eq!((s.is_background, s.keyboard_shortcut, s.path), (bg, None, None));
+    }
+}
+
+#[test]
+fn flush_pending_applies_pending_device_choices() {
+    let mut r = rig();
+    r.ctl.select_global_device(Some(DEV2.into()));
+    r.ctl.set_pad_output(3, Some(DEV2.into()), None).unwrap();
+    r.ctl.flush_pending();
+    let (groups, _, settings) = r.reopen();
+    assert_eq!(settings.selected_audio_device_name.as_deref(), Some(DEV2));
+    assert_eq!(groups[0].pads[3].device_name.as_deref(), Some(DEV2));
+}
+
+#[test]
+fn reselecting_the_current_global_device_is_a_noop() {
+    let mut r = rig();
+    r.ctl.select_global_device(Some(DEV2.into()));
+    r.ms(400);
+    r.assign(0, "a.wav");
+    r.play_until_playing(0);
+    let voice = r.engine.snapshot().voices[0].voice;
+    r.ctl.select_global_device(Some(DEV2.into()));
+    r.ms(400);
+    assert_eq!(r.state(0), PadState::Playing);
+    assert_eq!(r.engine.snapshot().voices[0].voice, voice, "no restart");
+    // Going back to the current device cancels a pending change.
+    r.ctl.select_global_device(Some(DEV.into()));
+    r.ms(100);
+    r.ctl.select_global_device(Some(DEV2.into()));
+    r.ms(400);
+    assert_eq!(r.snap().settings.selected_audio_device_name.as_deref(), Some(DEV2));
+    assert_eq!(r.engine.snapshot().voices[0].voice, voice, "no restart");
+}
+
+#[test]
+fn names_are_trimmed_capped_and_never_empty() {
+    let mut r = rig();
+    let id = r.ctl.add_fader("  Music ".into()).unwrap();
+    r.ctl.rename_pad(0, "  Intro  ".into()).unwrap();
+    r.ctl.add_bank(" Two ".into()).unwrap();
+    assert_eq!(r.pad(0).name, "Pad 1", "bank Two is shown");
+    r.ctl.switch_tab(0).unwrap();
+    assert_eq!(r.pad(0).name, "Intro");
+    assert_eq!(r.snap().faders[0].name, "Music");
+    assert_eq!(r.snap().banks[1].name, "Two");
+    let empty = CtlError::EmptyName;
+    assert_eq!(empty.to_string(), "Name cannot be empty");
+    assert_eq!(r.ctl.rename_pad(0, " \t ".into()), Err(empty.clone()));
+    assert_eq!(r.ctl.rename_fader(&id, "".into()), Err(empty.clone()));
+    assert_eq!(r.ctl.rename_bank(0, "  ".into()), Err(empty.clone()));
+    assert_eq!(r.ctl.add_bank(" ".into()), Err(empty.clone()));
+    assert_eq!(r.ctl.add_fader("".into()), Err(empty));
+    assert_eq!((r.snap().banks.len(), r.snap().faders.len()), (2, 1));
+    assert_eq!(r.pad(0).name, "Intro");
+    // Capped at 120 characters on a char boundary.
+    r.ctl.rename_pad(0, "ആ".repeat(200)).unwrap();
+    assert_eq!(r.pad(0).name, "ആ".repeat(120));
+    r.ctl.rename_bank(0, "x".repeat(121)).unwrap();
+    assert_eq!(r.reopen().0[0].name, "x".repeat(120));
+}
+
+#[test]
+fn remove_pad_keeps_a_library_copy_another_pad_uses() {
+    let mut r = rig();
+    r.assign(0, "a.wav");
+    let a = r.lib("a.wav");
+    r.ctl.assign_file(1, &a).unwrap();
+    r.ctl.remove_pad(0).unwrap();
+    assert!(a.is_file());
+    assert_eq!(r.path(0), Some(s(&a)));
+    r.play_until_playing(0);
+}
+
+#[test]
+fn assign_pad_fader_with_unknown_id_leaves_the_pad_unchanged() {
+    let mut r = rig();
+    let id = r.ctl.add_fader("Music".into()).unwrap();
+    r.ctl.update_fader_volume(0, 0.4).unwrap();
+    r.ctl.update_pad_volume(2, 0.7).unwrap();
+    r.ctl.assign_pad_fader(2, Some(id.clone())).unwrap();
+    r.ctl.update_pad_volume(2, 0.6).unwrap();
+    assert_eq!(r.ctl.assign_pad_fader(2, Some("nope".into())), Err(CtlError::InvalidIndex));
+    let p = r.pad(2);
+    assert_eq!((p.fader_id, p.volume), (Some(id), 0.6));
+}
+
+#[test]
+fn an_outside_path_used_in_two_banks_is_copied_in_once() {
+    let mut r = rig_with(|dir, st| {
+        for (k, id) in ["default", "g2"].iter().enumerate() {
+            let mut pads: Vec<Pad> = (1..=20).map(Pad::empty).collect();
+            pads[0].path = Some(s(&dir.join("src").join("a.wav")));
+            st.save_group(&PadGroup { id: id.to_string(), name: id.to_string(), pads }, k).unwrap();
+        }
+    });
+    let copy = s(&r.lib("a.wav"));
+    assert_eq!(r.path(0), Some(copy.clone()));
+    r.ctl.switch_tab(1).unwrap();
+    assert_eq!(r.path(0), Some(copy));
+    assert_eq!(std::fs::read_dir(r.dir.path().join("lib")).unwrap().count(), 1);
 }
