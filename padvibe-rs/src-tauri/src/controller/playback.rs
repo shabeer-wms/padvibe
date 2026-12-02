@@ -322,6 +322,7 @@ impl Controller {
             self.handle_engine_event(e);
         }
         let now = self.clock.now();
+        self.tick_midi(now);
         self.expire_starts(now);
         self.flush_volume_saves(now, false);
         self.apply_device_changes(now, false);

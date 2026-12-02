@@ -25,11 +25,13 @@ use crate::storage::{Storage, StorageError};
 use crate::timer::{self, TimerVoice, Urgency};
 
 pub use crate::snapshot::PadState;
+pub use midi::LearnTarget;
 
 mod banks;
 mod devices;
 mod faders;
 mod library;
+mod midi;
 mod pads;
 mod playback;
 
@@ -56,6 +58,8 @@ pub enum CtlError {
     /// The file name of a source file that does not exist.
     MissingFile(String),
     ShortcutTaken { key: String, pad: String },
+    /// MIDI Learn without a connected MIDI device.
+    NoMidiDevice,
     LastPad,
     LastBank,
     /// A pad, bank or fader name that is empty after trimming.
@@ -70,6 +74,7 @@ impl std::fmt::Display for CtlError {
             CtlError::UnsupportedFile(name) => write!(f, "Unsupported file type: {name}"),
             CtlError::MissingFile(name) => write!(f, "File not found: {name}"),
             CtlError::ShortcutTaken { key, pad } => write!(f, "Key {key} is already used by {pad}"),
+            CtlError::NoMidiDevice => f.write_str("Connect a MIDI device in Settings → MIDI first"),
             CtlError::LastPad => f.write_str("A bank keeps at least one pad"),
             CtlError::LastBank => f.write_str("The last bank cannot be deleted"),
             CtlError::EmptyName => f.write_str("Name cannot be empty"),
@@ -192,7 +197,8 @@ pub struct Controller {
     timer_socket: PortStatus,
     local_ip: Option<String>,
     log_path: String,
-    learning: bool,
+    learn: Option<midi::Learn>,
+    midi: Option<midi::MidiLink>,
     startup_error: Option<String>,
 
     dirty: bool,
@@ -249,7 +255,8 @@ impl Controller {
             timer_socket: PortStatus::Running,
             local_ip: None,
             log_path: String::new(),
-            learning: false,
+            learn: None,
+            midi: None,
             startup_error: None,
             dirty: true,
             last_state: None,
@@ -278,11 +285,6 @@ impl Controller {
 
     pub fn set_log_path(&mut self, path: String) {
         self.log_path = path;
-        self.dirty = true;
-    }
-
-    pub fn set_learning(&mut self, on: bool) {
-        self.learning = on;
         self.dirty = true;
     }
 
@@ -379,7 +381,7 @@ impl Controller {
             timer_socket: self.timer_socket.clone(),
             local_ip: self.local_ip.clone(),
             log_path: self.log_path.clone(),
-            learning: self.learning,
+            learning: self.learn.is_some(),
             startup_error: self.startup_error.clone(),
         }
     }

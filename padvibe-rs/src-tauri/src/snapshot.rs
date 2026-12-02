@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::api::diagnostics::PortStatus;
 use crate::audio::mixer::BlockLevels;
+use crate::controller::LearnTarget;
 use crate::model::{FilterType, ThemeMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -163,6 +164,8 @@ pub trait Emitter: Send + Sync {
     fn transport(&self, t: &TransportSnapshot);
     fn levels(&self, l: &LevelsSnapshot);
     fn notice(&self, message: &str);
+    /// MIDI Learn assigned Trigger ID `id` to `target` (the `midi_learned` event).
+    fn midi_learned(&self, _target: LearnTarget, _id: i64) {}
 }
 
 /// Test double that keeps everything it is given.
@@ -172,6 +175,7 @@ pub struct RecordingEmitter {
     pub transports: Mutex<Vec<TransportSnapshot>>,
     pub levels: Mutex<Vec<LevelsSnapshot>>,
     pub notices: Mutex<Vec<String>>,
+    pub learned: Mutex<Vec<(LearnTarget, i64)>>,
 }
 
 fn push<T>(m: &Mutex<Vec<T>>, v: T) {
@@ -190,5 +194,8 @@ impl Emitter for RecordingEmitter {
     }
     fn notice(&self, message: &str) {
         push(&self.notices, message.to_string());
+    }
+    fn midi_learned(&self, target: LearnTarget, id: i64) {
+        push(&self.learned, (target, id));
     }
 }
