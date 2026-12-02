@@ -56,6 +56,12 @@ pub fn trigger_release(core: Shared<'_>, i: usize) -> Res {
     ctl(&core, |c| c.release_pad(i))
 }
 
+/// Shift+click / Shift+key: restart a playing pad whatever its play mode.
+#[tauri::command(async)]
+pub fn trigger_pad_restart(core: Shared<'_>, i: usize) -> Res {
+    ctl(&core, |c| c.restart_pad_forced(i))
+}
+
 /// First press fades everything out; a second within 2 s stops at once.
 #[tauri::command(async)]
 pub fn panic_stop(core: Shared<'_>) -> Res {
@@ -362,6 +368,7 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         stop_pad,
         stop_all,
         trigger_release,
+        trigger_pad_restart,
         panic_stop,
         seek_pad,
         skip_pad,
