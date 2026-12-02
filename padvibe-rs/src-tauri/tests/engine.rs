@@ -98,7 +98,7 @@ impl Rig {
     fn next_with(&self, mut between: impl FnMut()) -> EngineEvent {
         loop {
             match self.raw(&mut between) {
-                EngineEvent::Decoding { .. } | EngineEvent::Decoded { .. } => {}
+                EngineEvent::Decoding { .. } | EngineEvent::Decoded { .. } | EngineEvent::OutputRate(_) => {}
                 e => return e,
             }
         }
@@ -179,9 +179,15 @@ impl Rig {
 
     /// `VoiceStarted(id)` with no `Decoding` before it (the audio was ready).
     fn started_now(&self, id: u64) {
-        match self.raw(|| {
+        let mut e = self.raw(|| {
             self.pump(0);
-        }) {
+        });
+        while matches!(e, EngineEvent::OutputRate(_)) {
+            e = self.raw(|| {
+                self.pump(0);
+            });
+        }
+        match e {
             EngineEvent::VoiceStarted { voice, .. } if voice == id => {}
             e => panic!("expected VoiceStarted({id}) at once, got {e:?}"),
         }

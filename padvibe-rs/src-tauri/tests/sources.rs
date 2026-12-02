@@ -274,7 +274,7 @@ fn drop_during_seek_skip_returns_promptly() {
     let near_end = scaled_total(&info, 44100) - 1000;
     let mut s = StreamSource::open(info, 44100, 1024).unwrap();
     s.seek(near_end);
-    poll_reads(&mut s, 200);
+    poll_reads(&mut s, 10);
     let t = Instant::now();
     drop(s);
     assert!(t.elapsed() < Duration::from_millis(500), "drop took {:?}", t.elapsed());
@@ -287,7 +287,7 @@ fn newer_seek_preempts_an_in_flight_skip() {
     let near_end = scaled_total(&info, 44100) - 1000;
     let mut s = StreamSource::open(info, 44100, 1024).unwrap();
     s.seek(near_end);
-    poll_reads(&mut s, 200);
+    poll_reads(&mut s, 10);
     s.seek(0);
     let t = Instant::now();
     let mut buf = [0.0; 64];

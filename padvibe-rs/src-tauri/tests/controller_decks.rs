@@ -225,7 +225,7 @@ fn crossfader_volume_and_routing_reach_the_outputs() {
 
     // Cue: a copy on the cue device's channels 2 and 3.
     r.ctl.deck_routing(0, true, true).unwrap();
-    r.until("phones play", BLOCK, |r| r.sink.pump(PHONES, BLOCK)[2] != 0.0);
+    r.until("phones play", BLOCK, |r| r.sink.pump(PHONES, BLOCK).get(2).is_some_and(|v| *v != 0.0));
     let b = r.sink.pump(PHONES, BLOCK);
     assert_eq!(b[0], 0.0);
     assert!(b[2] != 0.0 && b[3] != 0.0);

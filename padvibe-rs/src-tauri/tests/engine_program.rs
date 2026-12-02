@@ -76,6 +76,15 @@ impl Rig {
         self.wait("VoiceStarted", |e| matches!(e, EngineEvent::VoiceStarted { voice, .. } if *voice == id));
     }
 
+    /// Both starts, in whichever order they arrive.
+    fn started_both(&self, a: u64, b: u64) {
+        let mut seen = 0;
+        while seen < 2 {
+            self.wait("VoiceStarted", |e| matches!(e, EngineEvent::VoiceStarted { voice, .. } if *voice == a || *voice == b));
+            seen += 1;
+        }
+    }
+
     fn tap(&self) -> Consumer<f32> {
         if let Some((tap, rate)) = self.h.program_tap() {
             assert_eq!(rate, RATE as u32);
@@ -122,8 +131,7 @@ fn only_voices_sent_to_program_reach_it_at_their_send_gain() {
     let (a, b) = (r.wav("a.wav", 0.3), r.wav("b.wav", 0.1));
     let va = r.h.play(PlayRequest { to_program: true, program_gain: 0.5, ..req(&a) });
     let vb = r.h.play(req(&b));
-    r.started(va);
-    r.started(vb);
+    r.started_both(va, vb);
     let mut tap = r.tap();
     let out = r.run(10, &[], None);
     close(out[out.len() - 2], 0.4f32.tanh(), 1e-5); // the monitor mix has both, at their volumes
@@ -263,7 +271,7 @@ fn cue_copy_plays_prefader_on_the_cue_channels_and_is_silent_in_events() {
 
     // Stop: one VoiceFinished (the voice's), the copy stops with it.
     r.h.stop_path(&p);
-    match r.wait("VoiceFinished", |e| !matches!(e, EngineEvent::DevicesChanged)) {
+    match r.wait("VoiceFinished", |e| !matches!(e, EngineEvent::DevicesChanged | EngineEvent::OutputRate(_))) {
         EngineEvent::VoiceFinished { voice, .. } => assert_eq!(voice, v),
         e => panic!("unexpected {e:?}"),
     }

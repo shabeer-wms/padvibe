@@ -216,6 +216,8 @@ pub struct Controller {
     devices: Vec<DeviceInfo>,
     engine_dead: bool,
     engine_error: Option<String>,
+    /// Rate of the most recently opened output device, for Diagnostics.
+    output_rate: Option<u32>,
     switch_guard_until: Option<Instant>,
     /// Keyed by (bank, pad) index: `reindex` keeps them right when pads or banks are removed.
     volume_saves: HashMap<(usize, usize), VolumeSave>,
@@ -289,6 +291,7 @@ impl Controller {
             devices: Vec::new(),
             engine_dead: false,
             engine_error: None,
+            output_rate: None,
             switch_guard_until: None,
             volume_saves: HashMap::new(),
             fader_saves: HashMap::new(),
@@ -396,8 +399,7 @@ impl Controller {
         let device_name = self.settings.selected_audio_device_name.clone().or_else(|| {
             self.devices.iter().find(|d| d.is_default).map(|d| d.name.clone())
         });
-        // ponytail: the engine does not expose its device sample rate yet.
-        EngineView { status, message, sample_rate: None, device_name }
+        EngineView { status, message, sample_rate: self.output_rate, device_name }
     }
 
     pub fn state_snapshot(&self) -> StateSnapshot {

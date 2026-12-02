@@ -127,7 +127,9 @@ impl Controller {
         }
         let start = if from_start { pad.trim_start } else { self.tracks.get(&path).map_or(0.0, |t| t.position) };
         self.start_voice(path.clone(), &pad, start);
-        self.set_now_playing(&pad.name);
+        if pad.send_program {
+            self.set_now_playing(&pad.name);
+        }
         self.tracks.get_mut(&path).expect("just started").pad = i;
         self.follow_visited.insert(i);
     }
@@ -487,12 +489,12 @@ impl Controller {
                     self.follow(&path, from);
                 }
             }
-            EngineEvent::PlayFailed { path, reason } => {
-                // A path no pad tracks (released meanwhile) gets no entry: the map stays bounded.
             // Waiting for its decode, not for the device: the 2 s window opens once it is done
             // (a decode stuck past the grace still expires).
             EngineEvent::Decoding { voice, path } => self.open_start_window(voice, &path, DECODE_GRACE),
             EngineEvent::Decoded { voice, path } => self.open_start_window(voice, &path, Duration::ZERO),
+            EngineEvent::PlayFailed { path, reason } => {
+                // A path no pad tracks (released meanwhile) gets no entry: the map stays bounded.
                 if let Some(t) = self.tracks.get_mut(&path) {
                     t.outstanding = t.outstanding.saturating_sub(1);
                     if matches!(t.phase, Phase::Starting { .. }) && t.outstanding == 0 {
@@ -517,13 +519,15 @@ impl Controller {
                 self.engine_error = Some(message);
             }
             EngineEvent::ProgramTapReady { .. } => self.program_tap_ready(),
+            EngineEvent::OutputRate(r) => {
+                self.output_rate = Some(r);
+                self.dirty = true;
+            }
             EngineEvent::InputStatus { .. } => {} // the status comes with the snapshot's input meters
         }
         self.dirty = true;
     }
 
-    /// Drains engine events, expires stale starts, saves throttled volumes, refreshes positions
-    /// from the engine and emits `state`/`transport` per the coalescing policy.
     /// Restarts the confirmation window of the start `voice` of `path`, `extra` from now.
     fn open_start_window(&mut self, voice: u64, path: &str, extra: Duration) {
         let at = self.clock.now() + extra;
@@ -534,6 +538,8 @@ impl Controller {
         }
     }
 
+    /// Drains engine events, expires stale starts, saves throttled volumes, refreshes positions
+    /// from the engine and emits `state`/`transport` per the coalescing policy.
     pub fn tick(&mut self) {
         while let Ok(e) = self.events.try_recv() {
             self.handle_engine_event(e);

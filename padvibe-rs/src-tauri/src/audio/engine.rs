@@ -127,6 +127,8 @@ pub enum EngineEvent {
     /// A new Program tap is ready (the main device opened or changed): take it with `program_tap`.
     /// Sent only after the first `program_tap` call.
     ProgramTapReady { rate: u32 },
+    /// An output device opened at `rate` Hz (shown in Diagnostics).
+    OutputRate(u32),
     /// A live input's device opened (`ok`) or is missing or lost ("No signal").
     InputStatus { id: u64, ok: bool },
 }
@@ -1731,6 +1733,7 @@ impl Worker {
         match res {
             Ok(mut dev) => {
                 tracing::info!(device = %key, actual = %dev.sink.name(), rate = dev.rate, channels = dev.sink.channels(), "output device open");
+                self.emit(EngineEvent::OutputRate(dev.rate));
                 lock(&self.shared).levels.push(dev.levels.clone());
                 dev.serial = self.next_serial;
                 self.next_serial += 1;
