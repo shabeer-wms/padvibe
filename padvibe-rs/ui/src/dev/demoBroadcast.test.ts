@@ -42,6 +42,41 @@ describe('demo stream', () => {
     expect(d.b.state).toBe('reconnecting');
   });
 
+  it('reports_stream_health_and_logs_connect_overrun_drop_and_reconnect', () => {
+    const d = demo();
+    d.handlers.stream_go_live({ id: 1 });
+    vi.advanceTimersByTime(1200);
+    expect(d.b.connectedAtMs).toBe(Date.now());
+    for (let s = 1; s <= 26; s++) d.tick(1, s * 1000, []);
+    expect(d.b.kbps).toBeGreaterThan(110);
+    expect(d.b.kbps).toBeLessThan(146);
+    expect(d.b.bytesSent).toBeGreaterThan(26 * 110 * 125);
+    expect(d.b.overruns).toBe(1);
+    d.drop();
+    expect(d.b).toMatchObject({ reconnects: 1, connectedAtMs: null });
+    vi.advanceTimersByTime(1500);
+    expect(d.b.log!.map((e) => e.level + ' ' + e.msg)).toEqual(
+      expect.arrayContaining([
+        'info Connecting to radio.example.org:8001/main (MP3 128 kbps)',
+        'info Connected: Icecast 2.4.4 accepted the source',
+        'warn Send buffer overrun: 120 ms of audio dropped',
+        'error Connection lost: the server closed the connection',
+        'warn Reconnecting in 1.5 s (attempt 1)',
+        'info Reconnected after 1.5 s',
+      ]),
+    );
+    d.handlers.broadcast_log_clear({});
+    expect(d.b.log).toEqual([]);
+  });
+
+  it('meters_clip_now_and_then', () => {
+    const d = demo();
+    d.tick(0.03, 22_050, []); // 22 s: inside the mic's 100 ms clip (every 11 s)
+    expect(d.b.inputs[0].level.l).toBe(1);
+    d.tick(0.03, 21_050, []); // 21 s: Program's (every 7 s)
+    expect(d.b.programPeak.l).toBe(1);
+  });
+
   it('refuses_to_go_live_twice_or_without_a_password', () => {
     const d = demo();
     expect(() => d.handlers.stream_go_live({ id: 2 })).toThrow('no password');

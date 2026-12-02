@@ -203,6 +203,26 @@ export interface BroadcastView {
   cueDevice: string | null;
   cueChannels: [number, number] | null;
   autoConnect: boolean;
+  // Stream health; optional until every core build sends them (the dashboard shows "—").
+  /** Measured send rate. */
+  kbps?: number;
+  bytesSent?: number;
+  /** Encoder/network buffer overruns since going live. */
+  overruns?: number;
+  reconnects?: number;
+  /** Epoch ms of the current connection; null while not connected. */
+  connectedAtMs?: number | null;
+  /** Audio queued for the encoder/socket. */
+  bufferMs?: number;
+  /** The last 200 stream events, oldest first. */
+  log?: BroadcastLogEntry[];
+}
+
+export interface BroadcastLogEntry {
+  /** Epoch ms. */
+  t: number;
+  level: 'info' | 'warn' | 'error';
+  msg: string;
 }
 
 export interface DeckView {
