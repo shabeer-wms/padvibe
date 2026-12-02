@@ -4,6 +4,8 @@ pub mod clock;
 pub mod commands;
 pub mod controller;
 pub mod events;
+pub mod hotkeys;
+pub mod menu;
 pub mod snapshot;
 pub mod logging;
 pub mod midi;

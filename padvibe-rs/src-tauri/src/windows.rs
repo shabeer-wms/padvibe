@@ -1,6 +1,5 @@
 //! Windows: focusing the main window, the timer overlay window and native file drops.
-//! The macOS app menu (Edit for copy/paste, Window, Cmd+Q) is Tauri's default menu, which
-//! `Builder::build` installs on macOS when no menu is set.
+//! The app menu is in `menu.rs`.
 
 use serde::Serialize;
 use tauri::{AppHandle, DragDropEvent, Manager, Runtime, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent};

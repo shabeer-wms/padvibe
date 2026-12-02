@@ -20,7 +20,7 @@ use crate::midi::{MidiPorts, MidirPorts};
 use crate::snapshot::Emitter;
 use crate::storage::library::Library;
 use crate::storage::Storage;
-use crate::{commands, logging, paths, signals, windows};
+use crate::{commands, hotkeys, logging, menu, paths, signals, windows};
 
 const TICK: Duration = Duration::from_millis(20);
 const NOT_STARTED: &str = "not started in this build";
@@ -189,22 +189,28 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| windows::focus_main(app)))
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(hotkeys::on_shortcut).build())
+        .menu(menu::build)
+        .on_menu_event(menu::on_event)
         .invoke_handler(commands::handler())
         .setup(move |app| {
             let outbox = Arc::new(Outbox::default());
             let emitter = Arc::new(TauriEmitter { app: app.handle().clone(), outbox: outbox.clone() });
             let midi: Arc<dyn MidiPorts> = Arc::new(MidirPorts::new());
-            let core = boot(&dir, Arc::new(CpalSinkFactory), emitter, Some(midi))?;
+            let core = boot(&dir, Arc::new(CpalSinkFactory), emitter.clone(), Some(midi))?;
             core.with(|c| {
                 c.set_local_ip(local_ipv4());
                 c.set_log_path(log.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
             })?;
+            app.manage(hotkeys::Hotkeys::default());
             {
                 let (app, stop) = (app.handle().clone(), core.stop.clone());
                 std::thread::Builder::new().name("padvibe-events".into()).spawn(move || crate::events::pump(app, outbox, stop))?;
             }
             signals::install(core.clone());
             autoplay(core.clone());
+            // The pump registers global hotkeys from each state it sends: send the first one now.
+            emitter.state(&core.with(|c| c.state_snapshot())?);
             app.manage(core);
             app.manage(log);
             // The main window is created only now (`create: false` in tauri.conf.json), so its

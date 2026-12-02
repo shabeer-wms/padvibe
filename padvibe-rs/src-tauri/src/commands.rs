@@ -6,12 +6,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::Serialize;
 use tauri::{AppHandle, Runtime, State};
 
 use crate::app::Core;
 use crate::controller::{is_supported_audio, Controller, CtlResult};
 use crate::events::LearnTargetArg;
-use crate::model::FilterType;
+use crate::model::{FilterType, PadKind, PadMoveMode, PlayMode};
 use crate::snapshot::StateSnapshot;
 use crate::storage::library::Library;
 
@@ -47,6 +48,18 @@ pub fn stop_pad(core: Shared<'_>, i: usize) -> Res {
 #[tauri::command(async)]
 pub fn stop_all(core: Shared<'_>) -> Res {
     core.with(|c| c.stop_all())
+}
+
+/// Key-up / note-off: stops a `hold` pad, a no-op for the other modes.
+#[tauri::command(async)]
+pub fn trigger_release(core: Shared<'_>, i: usize) -> Res {
+    ctl(&core, |c| c.release_pad(i))
+}
+
+/// First press fades everything out; a second within 2 s stops at once.
+#[tauri::command(async)]
+pub fn panic_stop(core: Shared<'_>) -> Res {
+    core.with(|c| c.panic_stop())
 }
 
 #[tauri::command(async)]
@@ -141,6 +154,64 @@ pub fn assign_pad_fader(core: Shared<'_>, i: usize, fader: Option<String>) -> Re
     ctl(&core, |c| c.assign_pad_fader(i, fader))
 }
 
+#[tauri::command(async)]
+pub fn set_pad_play_mode(core: Shared<'_>, i: usize, mode: PlayMode) -> Res {
+    ctl(&core, |c| c.set_pad_play_mode(i, mode))
+}
+
+#[tauri::command(async)]
+pub fn set_pad_fades(core: Shared<'_>, i: usize, fade_in_ms: u32, fade_out_ms: u32) -> Res {
+    ctl(&core, |c| c.set_pad_fades(i, fade_in_ms, fade_out_ms))
+}
+
+#[tauri::command(async)]
+pub fn set_pad_choke(core: Shared<'_>, i: usize, group: Option<u8>) -> Res {
+    ctl(&core, |c| c.set_pad_choke(i, group))
+}
+
+#[tauri::command(async)]
+pub fn set_pad_kind(core: Shared<'_>, i: usize, kind: PadKind) -> Res {
+    ctl(&core, |c| c.set_pad_kind(i, kind))
+}
+
+#[tauri::command(async)]
+pub fn set_pad_trim(core: Shared<'_>, i: usize, start: f64, end: Option<f64>) -> Res {
+    ctl(&core, |c| c.set_pad_trim(i, start, end))
+}
+
+/// The trim `detect_pad_trim` applied, in absolute file seconds.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Trim {
+    pub start: f64,
+    pub end: Option<f64>,
+}
+
+/// The P3 two-step contract: the silence analysis (up to 10 s) runs on the blocking pool with
+/// the controller unlocked; the result applies only if the pad still holds the same file.
+#[tauri::command]
+pub async fn detect_pad_trim(core: Shared<'_>, i: usize) -> Res<Trim> {
+    let (path, engine) = ctl(&core, |c| c.trim_analysis_target(i))?;
+    let p = path.clone();
+    let (first, last) = blocking(move || engine.analyze_silence(&p)).await?;
+    let (start, end) = ctl(&core, |c| c.apply_detected_trim(i, &path, first, last))?;
+    Ok(Trim { start, end })
+}
+
+#[tauri::command(async)]
+pub fn set_pad_follow(core: Shared<'_>, i: usize, on: bool) -> Res {
+    ctl(&core, |c| c.set_pad_follow(i, on))
+}
+
+#[tauri::command(async)]
+pub fn set_pad_color(core: Shared<'_>, i: usize, color: Option<i64>) -> Res {
+    ctl(&core, |c| c.set_pad_color(i, color))
+}
+
+#[tauri::command(async)]
+pub fn move_pad(core: Shared<'_>, from: usize, to: usize, mode: PadMoveMode) -> Res {
+    ctl(&core, |c| c.move_pad(from, to, mode))
+}
+
 // ---- volumes ----
 
 #[tauri::command(async)]
@@ -200,6 +271,18 @@ pub fn rename_bank(core: Shared<'_>, i: usize, name: String) -> Res {
 #[tauri::command(async)]
 pub fn delete_bank(core: Shared<'_>, i: usize) -> Res {
     ctl(&core, |c| c.delete_bank(i))
+}
+
+/// False when already on the last bank (no wrap).
+#[tauri::command(async)]
+pub fn next_bank(core: Shared<'_>) -> Res<bool> {
+    core.with(|c| c.next_bank())
+}
+
+/// False when already on the first bank (no wrap).
+#[tauri::command(async)]
+pub fn prev_bank(core: Shared<'_>) -> Res<bool> {
+    core.with(|c| c.prev_bank())
 }
 
 // ---- devices and MIDI ----
@@ -278,6 +361,8 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         play_pad,
         stop_pad,
         stop_all,
+        trigger_release,
+        panic_stop,
         seek_pad,
         skip_pad,
         restart_pad,
@@ -293,6 +378,15 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         set_pad_output,
         set_pad_filter,
         assign_pad_fader,
+        set_pad_play_mode,
+        set_pad_fades,
+        set_pad_choke,
+        set_pad_kind,
+        set_pad_trim,
+        detect_pad_trim,
+        set_pad_follow,
+        set_pad_color,
+        move_pad,
         update_pad_volume,
         update_fader_volume,
         update_master_volume,
@@ -304,6 +398,8 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         add_bank,
         rename_bank,
         delete_bank,
+        next_bank,
+        prev_bank,
         select_audio_device,
         refresh_audio_devices,
         refresh_midi_devices,

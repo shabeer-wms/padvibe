@@ -168,7 +168,10 @@ pub fn pump(app: AppHandle, outbox: std::sync::Arc<Outbox>, stop: std::sync::Arc
     use std::sync::atomic::Ordering;
     while !stop.load(Ordering::Relaxed) {
         outbox.drain(Duration::from_millis(100), |p| match p {
-            Pending::State(s) => emit_to_all(&app, "state", s),
+            Pending::State(s) => {
+                crate::hotkeys::sync(&app, &s);
+                emit_to_all(&app, "state", s)
+            }
             Pending::Transport(t) => emit_to_all(&app, "transport", t),
             Pending::Levels(l) => emit_to_all(&app, "levels", l),
         });
