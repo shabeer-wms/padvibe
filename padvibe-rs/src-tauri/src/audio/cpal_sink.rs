@@ -54,6 +54,10 @@ fn device_name(d: &cpal::Device) -> String {
     d.description().map(|x| x.name().to_string()).unwrap_or_else(|_| d.to_string())
 }
 
+fn is_asio(host: &cpal::Host) -> bool {
+    host.id().name().to_ascii_lowercase().contains("asio")
+}
+
 fn find_output(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
     host.output_devices().ok()?.find(|d| device_name(d) == name)
 }
@@ -65,13 +69,19 @@ fn find_input(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
 impl SinkFactory for CpalSinkFactory {
     fn list(&self) -> Vec<DeviceInfo> {
         let host = host();
-        let default = host.default_output_device().map(|d| device_name(&d));
+        // ASIO loads a driver to answer any config query, and only one driver can be loaded:
+        // listing must not touch them (it would unload the one in use). Names only.
+        let asio = is_asio(&host);
+        let default = if asio { None } else { host.default_output_device().map(|d| device_name(&d)) };
         let Ok(devices) = host.output_devices() else {
             return Vec::new();
         };
         devices
             .map(|d| {
                 let name = device_name(&d);
+                if asio {
+                    return DeviceInfo { id: 0, is_default: false, name, host_api: host.id().name().into(), channels: 2 };
+                }
                 let channels = d
                     .supported_output_configs()
                     .ok()
@@ -115,13 +125,17 @@ impl SinkFactory for CpalSinkFactory {
 
     fn list_inputs(&self) -> Vec<DeviceInfo> {
         let host = host();
-        let default = host.default_input_device().map(|d| device_name(&d));
+        let asio = is_asio(&host);
+        let default = if asio { None } else { host.default_input_device().map(|d| device_name(&d)) };
         let Ok(devices) = host.input_devices() else {
             return Vec::new();
         };
         devices
             .map(|d| {
                 let name = device_name(&d);
+                if asio {
+                    return DeviceInfo { id: 0, is_default: false, name, host_api: host.id().name().into(), channels: 2 };
+                }
                 let channels = d
                     .supported_input_configs()
                     .ok()
@@ -201,6 +215,13 @@ fn start_input(name: &str, mut capture: CaptureFn, lost: Arc<AtomicBool>) -> Res
             on_error,
             None,
         ),
+        SampleFormat::I24 => device.build_input_stream(
+            config,
+            move |data: &[cpal::I24], _: &_| capture_converted(&mut capture, &mut scratch, data, ch, |s| s.inner() as f32 / 8_388_608.0),
+            on_error,
+            None,
+        ),
+        SampleFormat::F64 => device.build_input_stream(config, move |data: &[f64], _: &_| capture_converted(&mut capture, &mut scratch, data, ch, |s| s as f32), on_error, None),
         other => return Err(SinkError::Open(format!("unsupported sample format {other}"))),
     };
     let stream = built.map_err(|e| SinkError::Open(e.to_string()))?;
@@ -264,6 +285,21 @@ fn start_stream(name: &str, buffer_frames: u32, channels: Option<u16>, mut rende
             on_error,
             None,
         ),
+        SampleFormat::I32 => device.build_output_stream(
+            config,
+            move |out: &mut [i32], _: &_| render_converted(&mut render, &mut scratch, out, |s| (s.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32),
+            on_error,
+            None,
+        ),
+        SampleFormat::I24 => device.build_output_stream(
+            config,
+            move |out: &mut [cpal::I24], _: &_| {
+                render_converted(&mut render, &mut scratch, out, |s| cpal::I24::new((s.clamp(-1.0, 1.0) * 8_388_607.0) as i32).unwrap_or_default())
+            },
+            on_error,
+            None,
+        ),
+        SampleFormat::F64 => device.build_output_stream(config, move |out: &mut [f64], _: &_| render_converted(&mut render, &mut scratch, out, |s| s as f64), on_error, None),
         other => return Err(SinkError::Open(format!("unsupported sample format {other}"))),
     };
     let stream = built.map_err(|e| SinkError::Open(e.to_string()))?;
