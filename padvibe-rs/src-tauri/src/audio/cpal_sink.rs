@@ -7,13 +7,14 @@
 //! threads with a deadline, so a close that hangs is measured there (`Wedged`, device blocked)
 //! and a reopen of the same device never overlaps the native close.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfig};
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 
 use super::sink::{CaptureFn, DeviceInfo, InputStream, OutputSink, RenderFn, SinkError, SinkFactory};
 
@@ -37,6 +38,7 @@ fn resolve_host(name: &str, available: &[cpal::HostId]) -> Option<cpal::HostId> 
 pub fn select_host(name: &str) -> bool {
     let id = resolve_host(name, &cpal::available_hosts());
     *SELECTED_HOST.lock().unwrap_or_else(|e| e.into_inner()) = id;
+    on_asio(|asio| asio.devices.clear());
     id.is_some()
 }
 
@@ -58,43 +60,154 @@ fn is_asio(host: &cpal::Host) -> bool {
     host.id().name().to_ascii_lowercase().contains("asio")
 }
 
-fn find_output(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
-    host.output_devices().ok()?.find(|d| device_name(d) == name)
+/// ASIO needs its own rules: cpal's enumeration LOADS each driver, only one driver can be loaded
+/// at a time, and drivers are COM objects tied to the thread that made them. So every ASIO call
+/// runs on one long-lived thread, which enumerates once and owns every ASIO stream.
+#[derive(Default)]
+struct Asio {
+    devices: Vec<cpal::Device>,
+    streams: HashMap<u64, cpal::Stream>,
+    next: u64,
 }
 
-fn find_input(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
-    host.input_devices().ok()?.find(|d| device_name(d) == name)
+impl Asio {
+    /// Enumerated once (while nothing is loaded) and kept; an empty result is retried.
+    fn devices(&mut self) -> Vec<cpal::Device> {
+        if self.devices.is_empty() {
+            tracing::info!("enumerating ASIO drivers");
+            self.devices = host().devices().map(|d| d.collect()).unwrap_or_default();
+            let names: Vec<String> = self.devices.iter().map(device_name).collect();
+            tracing::info!(?names, "ASIO drivers found");
+        }
+        self.devices.clone()
+    }
+}
+
+type AsioJob = Box<dyn FnOnce(&mut Asio) + Send>;
+
+/// Runs `f` on the ASIO thread and waits for it. None when that thread has died.
+fn on_asio<R: Send + 'static>(f: impl FnOnce(&mut Asio) -> R + Send + 'static) -> Option<R> {
+    static THREAD: OnceLock<Sender<AsioJob>> = OnceLock::new();
+    let jobs = THREAD.get_or_init(|| {
+        let (tx, rx) = unbounded::<AsioJob>();
+        // A spawn failure drops `rx`, so every send below fails and callers see None.
+        let _ = thread::Builder::new().name("padvibe-asio".into()).spawn(move || {
+            let mut state = Asio::default();
+            for job in rx {
+                job(&mut state);
+            }
+        });
+        tx
+    });
+    let (tx, rx) = bounded(1);
+    jobs.send(Box::new(move |state| {
+        let _ = tx.send(f(state));
+    }))
+    .ok()?;
+    rx.recv().ok()
+}
+
+fn all_devices(host: &cpal::Host) -> Vec<cpal::Device> {
+    if is_asio(host) {
+        return on_asio(Asio::devices).unwrap_or_default();
+    }
+    host.devices().map(|d| d.collect()).unwrap_or_default()
+}
+
+fn max_output_channels(d: &cpal::Device) -> Option<u16> {
+    d.supported_output_configs().ok()?.map(|c| c.channels()).max()
+}
+
+fn max_input_channels(d: &cpal::Device) -> Option<u16> {
+    d.supported_input_configs().ok()?.map(|c| c.channels()).max()
+}
+
+/// ASIO has no default: the first driver with outputs stands in (without enumerating again).
+fn default_output_name(host: &cpal::Host) -> Option<String> {
+    if is_asio(host) {
+        return all_devices(host).iter().find(|d| max_output_channels(d).is_some()).map(device_name);
+    }
+    host.default_output_device().map(|d| device_name(&d))
+}
+
+/// Some ASIO drivers (Realtek) report a 0 Hz default until a stream runs: use 48 kHz if offered.
+fn known_rate(default: Result<SupportedStreamConfig, cpal::Error>, ranges: Option<Vec<cpal::SupportedStreamConfigRange>>) -> Result<SupportedStreamConfig, SinkError> {
+    if let Ok(c) = &default {
+        if c.sample_rate() > 0 {
+            return Ok(*c);
+        }
+    }
+    let ranges = ranges.unwrap_or_default();
+    ranges
+        .iter()
+        .find(|c| c.contains_rate(48_000))
+        .map(|c| c.with_sample_rate(48_000))
+        .or_else(|| ranges.iter().find(|c| c.max_sample_rate() > 0).map(|c| c.with_max_sample_rate()))
+        .ok_or_else(|| match default {
+            Err(e) => SinkError::Open(e.to_string()),
+            Ok(_) => SinkError::Open("the driver reports no usable sample rate".into()),
+        })
+}
+
+type Started = Result<(cpal::Stream, u32, u16), SinkError>;
+
+/// Builds the stream for `name` and holds it until `close_rx` ends, on this thread (or, for ASIO,
+/// on the ASIO thread). Reports the outcome on `ready`.
+fn hold_stream(name: String, input: bool, close_rx: Receiver<()>, ready: Sender<Result<(u32, u16), SinkError>>, start: impl FnOnce(cpal::Device) -> Started + Send + 'static) {
+    let host = host();
+    let find = move |devices: Vec<cpal::Device>| {
+        devices
+            .into_iter()
+            .find(|d| device_name(d) == name && if input { max_input_channels(d).is_some() } else { max_output_channels(d).is_some() })
+            .ok_or_else(|| SinkError::NotFound(name.clone()))
+    };
+    if !is_asio(&host) {
+        match find(all_devices(&host)).and_then(start) {
+            Ok((stream, rate, ch)) => {
+                let _ = ready.send(Ok((rate, ch)));
+                let _ = close_rx.recv(); // until the sink is dropped
+                drop(stream);
+            }
+            Err(e) => {
+                let _ = ready.send(Err(e));
+            }
+        }
+        return;
+    }
+    let opened = on_asio(move |asio| {
+        let (stream, rate, ch) = find(asio.devices()).and_then(start)?;
+        asio.next += 1;
+        asio.streams.insert(asio.next, stream);
+        Ok::<_, SinkError>((asio.next, rate, ch))
+    });
+    match opened.unwrap_or_else(|| Err(SinkError::Open("the ASIO thread ended".into()))) {
+        Ok((key, rate, ch)) => {
+            let _ = ready.send(Ok((rate, ch)));
+            let _ = close_rx.recv();
+            on_asio(move |asio| drop(asio.streams.remove(&key)));
+        }
+        Err(e) => {
+            let _ = ready.send(Err(e));
+        }
+    }
 }
 
 impl SinkFactory for CpalSinkFactory {
     fn list(&self) -> Vec<DeviceInfo> {
         let host = host();
-        // ASIO loads a driver to answer any config query, and only one driver can be loaded:
-        // listing must not touch them (it would unload the one in use). Names only.
-        let asio = is_asio(&host);
-        let default = if asio { None } else { host.default_output_device().map(|d| device_name(&d)) };
-        let Ok(devices) = host.output_devices() else {
-            return Vec::new();
-        };
-        devices
-            .map(|d| {
-                let name = device_name(&d);
-                if asio {
-                    return DeviceInfo { id: 0, is_default: false, name, host_api: host.id().name().into(), channels: 2 };
-                }
-                let channels = d
-                    .supported_output_configs()
-                    .ok()
-                    .and_then(|c| c.map(|c| c.channels()).max())
-                    .or_else(|| d.default_output_config().ok().map(|c| c.channels()))
-                    .unwrap_or(2);
-                DeviceInfo { id: 0, is_default: default.as_ref() == Some(&name), name, host_api: host.id().name().into(), channels }
+        let default = default_output_name(&host);
+        all_devices(&host)
+            .iter()
+            .filter_map(|d| {
+                let channels = max_output_channels(d)?;
+                let name = device_name(d);
+                Some(DeviceInfo { id: 0, is_default: default.as_ref() == Some(&name), name, host_api: host.id().name().into(), channels })
             })
             .collect()
     }
 
     fn default_name(&self) -> Option<String> {
-        host().default_output_device().map(|d| device_name(&d))
+        default_output_name(&host())
     }
 
     fn open(&self, name: &str, buffer_frames: u32, channels: Option<u16>, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError> {
@@ -107,16 +220,8 @@ impl SinkFactory for CpalSinkFactory {
             .name(format!("padvibe-stream-{name}"))
             .spawn(move || {
                 let _done = done_tx; // dropped after the stream, even on a panic: releases `CpalSink::drop`
-                match start_stream(&n, buffer_frames, channels, render, lost) {
-                    Ok((stream, rate, ch)) => {
-                        let _ = ready_tx.send(Ok((rate, ch)));
-                        let _ = close_rx.recv(); // until the sink is dropped
-                        drop(stream);
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                    }
-                }
+                let device_name = n.clone();
+                hold_stream(n, false, close_rx, ready_tx, move |device| start_stream(&device_name, device, buffer_frames, channels, render, lost));
             })
             .map_err(|e| SinkError::Open(format!("cannot start a stream thread: {e}")))?;
         let (rate, ch) = ready_rx.recv().map_err(|_| SinkError::Open("stream thread ended".into()))??;
@@ -125,24 +230,14 @@ impl SinkFactory for CpalSinkFactory {
 
     fn list_inputs(&self) -> Vec<DeviceInfo> {
         let host = host();
-        let asio = is_asio(&host);
-        let default = if asio { None } else { host.default_input_device().map(|d| device_name(&d)) };
-        let Ok(devices) = host.input_devices() else {
-            return Vec::new();
-        };
-        devices
-            .map(|d| {
-                let name = device_name(&d);
-                if asio {
-                    return DeviceInfo { id: 0, is_default: false, name, host_api: host.id().name().into(), channels: 2 };
-                }
-                let channels = d
-                    .supported_input_configs()
-                    .ok()
-                    .and_then(|c| c.map(|c| c.channels()).max())
-                    .or_else(|| d.default_input_config().ok().map(|c| c.channels()))
-                    .unwrap_or(2);
-                DeviceInfo { id: 0, is_default: default.as_ref() == Some(&name), name, host_api: host.id().name().into(), channels }
+        // ASIO has no default device.
+        let default = if is_asio(&host) { None } else { host.default_input_device().map(|d| device_name(&d)) };
+        all_devices(&host)
+            .iter()
+            .filter_map(|d| {
+                let channels = max_input_channels(d)?;
+                let name = device_name(d);
+                Some(DeviceInfo { id: 0, is_default: default.as_ref() == Some(&name), name, host_api: host.id().name().into(), channels })
             })
             .collect()
     }
@@ -158,16 +253,8 @@ impl SinkFactory for CpalSinkFactory {
             .name(format!("padvibe-input-{name}"))
             .spawn(move || {
                 let _done = done_tx;
-                match start_input(&n, capture, lost) {
-                    Ok((stream, rate, ch)) => {
-                        let _ = ready_tx.send(Ok((rate, ch)));
-                        let _ = close_rx.recv();
-                        drop(stream);
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                    }
-                }
+                let device_name = n.clone();
+                hold_stream(n, true, close_rx, ready_tx, move |device| start_input(&device_name, device, capture, lost));
             })
             .map_err(|e| SinkError::Open(format!("cannot start a stream thread: {e}")))?;
         let (rate, ch) = ready_rx.recv().map_err(|_| SinkError::Open("stream thread ended".into()))??;
@@ -177,12 +264,10 @@ impl SinkFactory for CpalSinkFactory {
 
 /// The device's widest config at its default rate (a Dante receiver exposes all its channels),
 /// else its default.
-fn start_input(name: &str, mut capture: CaptureFn, lost: Arc<AtomicBool>) -> Result<(cpal::Stream, u32, u16), SinkError> {
+fn start_input(name: &str, device: cpal::Device, mut capture: CaptureFn, lost: Arc<AtomicBool>) -> Started {
     // Breadcrumbs: a native driver crash leaves no panic, so the last line says where it died.
     tracing::info!(device = name, "opening input stream");
-    let host = host();
-    let device = find_input(&host, name).ok_or_else(|| SinkError::NotFound(name.into()))?;
-    let default = device.default_input_config().map_err(|e| SinkError::Open(e.to_string()))?;
+    let default = known_rate(device.default_input_config(), device.supported_input_configs().ok().map(|c| c.collect()))?;
     let rate = default.sample_rate();
     let widest = device
         .supported_input_configs()
@@ -246,7 +331,7 @@ fn capture_converted<T: Copy>(capture: &mut CaptureFn, scratch: &mut [f32], data
 
 /// The device's default config, or one with `channels` at the default rate when it has one.
 fn pick_config(device: &cpal::Device, channels: Option<u16>) -> Result<SupportedStreamConfig, SinkError> {
-    let default = device.default_output_config().map_err(|e| SinkError::Open(e.to_string()))?;
+    let default = known_rate(device.default_output_config(), device.supported_output_configs().ok().map(|c| c.collect()))?;
     let Some(want) = channels.filter(|c| *c != default.channels()) else {
         return Ok(default);
     };
@@ -256,10 +341,8 @@ fn pick_config(device: &cpal::Device, channels: Option<u16>) -> Result<Supported
     Ok(found.map(|c| c.with_sample_rate(rate)).unwrap_or(default))
 }
 
-fn start_stream(name: &str, buffer_frames: u32, channels: Option<u16>, mut render: RenderFn, lost: Arc<AtomicBool>) -> Result<(cpal::Stream, u32, u16), SinkError> {
-    tracing::info!(device = name, host = host().id().name(), "opening output stream");
-    let host = host();
-    let device = find_output(&host, name).ok_or_else(|| SinkError::NotFound(name.into()))?;
+fn start_stream(name: &str, device: cpal::Device, buffer_frames: u32, channels: Option<u16>, mut render: RenderFn, lost: Arc<AtomicBool>) -> Started {
+    tracing::info!(device = name, "opening output stream");
     let supported = pick_config(&device, channels)?;
     let fixed = matches!(supported.buffer_size(), SupportedBufferSize::Range { min, max } if (*min..=*max).contains(&buffer_frames));
     let config = StreamConfig {
