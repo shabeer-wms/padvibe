@@ -5,6 +5,12 @@ import App from './App.svelte';
 import { initStores } from './lib/stores';
 import TimerWindow from './timer/TimerWindow.svelte';
 
+// No native webview menu (Inspect Element, Reload): the app has its own right-click menus.
+// Text fields keep the native Cut/Copy/Paste menu.
+document.addEventListener('contextmenu', (e) => {
+  if (!(e.target as HTMLElement | null)?.closest('input, textarea, [contenteditable="true"]')) e.preventDefault();
+});
+
 async function boot() {
   // In a plain browser under `npm run dev` there is no Rust core, so a fake engine answers instead.
   // Dev only: the production build drops the demo backend and its test hook.
