@@ -16,6 +16,9 @@ export function formatElapsed(seconds: number): string {
   return `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
 }
 
+/** Local wall-clock `HH:MM:SS` of an epoch-ms time. */
+export const formatClock = (ms: number) => new Date(ms).toTimeString().slice(0, 8);
+
 const TILE_WIDTH = 176;
 const GAP = 10;
 

@@ -1,14 +1,12 @@
 <script lang="ts">
   import { removeInput, setInput, setInputVolume } from '../lib/api';
   import { act } from '../lib/act';
-  import { broadcast, peaks } from '../lib/stores';
   import type { InputConfig, InputDeviceView, InputView } from '../lib/types';
   import ChannelStrip from '../components/ChannelStrip.svelte';
+  import DbMeter from './DbMeter.svelte';
 
   let { input, devices }: { input: InputView; devices: InputDeviceView[] } = $props();
 
-  // svelte-ignore state_referenced_locally
-  const feed = peaks(broadcast, (b) => b?.inputs.find((x) => x.id === input.id)?.level);
   const device = $derived(devices.find((d) => d.name === input.deviceName));
   const count = $derived(device?.channels ?? Math.max(2, (input.channels[1] ?? input.channels[0]) + 1));
   const stereo = $derived(input.channels[1] != null);
@@ -59,13 +57,8 @@
 
   <div class="strip">
     {#if input.status === 'noSignal'}<span class="nosig" role="status">No signal</span>{/if}
-    <ChannelStrip
-      name={input.name}
-      volume={input.volume}
-      meters={[{ channel: 'l' }, { channel: 'r' }]}
-      {feed}
-      onvolume={(v) => act(setInputVolume(input.id, v))}
-    />
+    <DbMeter compact level={input.level} label={input.name} />
+    <ChannelStrip name={input.name} volume={input.volume} meters={[]} onvolume={(v) => act(setInputVolume(input.id, v))} />
   </div>
 
   <div class="btns">
@@ -145,7 +138,12 @@
   .strip {
     position: relative;
     display: flex;
-    justify-content: center;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+  .strip > :global(.strip) {
+    align-self: center;
   }
   .nosig {
     position: absolute;

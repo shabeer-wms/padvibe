@@ -136,6 +136,7 @@ export const streamGoLive = (id: number) => invoke<void>('stream_go_live', { id 
 export const streamStop = () => invoke<void>('stream_stop');
 /** Manual now-playing title; an empty string goes back to the automatic title. */
 export const streamSetTitle = (text: string) => invoke<void>('stream_set_title', { text });
+export const broadcastLogClear = () => invoke<void>('broadcast_log_clear');
 
 // Decks: `deck` is the deck index (0-based).
 export const deckLoad = (deck: number, path: string) => invoke<void>('deck_load', { deck, path });

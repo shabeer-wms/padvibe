@@ -41,6 +41,7 @@ export function initialBroadcast(): BroadcastView {
       { id: 2, deviceName: 'Dante Virtual Soundcard', channels: [2, 3], name: 'Studio feed', volume: 0.7, mute: false, toProgram: true, monitor: true, talkover: false, level: { l: 0, r: 0 }, status: 'noSignal' },
     ],
     cueDevice: null, cueChannels: null, autoConnect: false,
+    kbps: 0, bytesSent: 0, overruns: 0, reconnects: 0, connectedAtMs: null, bufferMs: 0, log: [],
   };
 }
 
@@ -70,7 +71,14 @@ export function broadcastDemo(b: BroadcastView, k: DecksView, push: () => void) 
   let autoTitle = '';
   let liveFor = 0; // seconds since the last (re)connect
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const setTitle = () => (b.title = manualTitle || autoTitle);
+  const log = (level: 'info' | 'warn' | 'error', msg: string) => {
+    b.log = [...(b.log ?? []), { t: Date.now(), level, msg }].slice(-200);
+  };
+  const setTitle = () => {
+    const next = manualTitle || autoTitle;
+    if (next !== b.title && b.state === 'live' && next) log('info', `Metadata updated: "${next}"`);
+    b.title = next;
+  };
   const later = (ms: number, fn: () => void) => {
     clearTimeout(timer);
     timer = setTimeout(() => {
@@ -82,14 +90,18 @@ export function broadcastDemo(b: BroadcastView, k: DecksView, push: () => void) 
   function connect(reconnect: boolean) {
     b.state = reconnect ? 'reconnecting' : 'connecting';
     later(reconnect ? 1500 : 1200, () => {
-      Object.assign(b, { state: 'live', error: null, listeners: b.listeners ?? 3 });
+      Object.assign(b, { state: 'live', error: null, listeners: b.listeners ?? 3, connectedAtMs: Date.now() });
       liveFor = 0;
+      log('info', reconnect ? 'Reconnected after 1.5 s' : 'Connected: Icecast 2.4.4 accepted the source');
     });
   }
   /** The server closed the connection: reconnect with backoff (the demo waits 1.5 s). */
   function drop() {
     if (b.state !== 'live') return;
     b.error = 'Connection lost: the server closed the connection';
+    Object.assign(b, { reconnects: (b.reconnects ?? 0) + 1, connectedAtMs: null, kbps: 0 });
+    log('error', b.error);
+    log('warn', 'Reconnecting in 1.5 s (attempt 1)');
     connect(true);
     push();
   }
@@ -168,13 +180,17 @@ export function broadcastDemo(b: BroadcastView, k: DecksView, push: () => void) 
     stream_go_live: ({ id }) => {
       if (b.state !== 'idle') throw new Error('Already on air: stop first');
       if (!findProfile(id).hasPassword) throw new Error('The profile has no password');
-      Object.assign(b, { profileId: id, error: null, elapsedS: 0, listeners: null });
+      const p = findProfile(id);
+      Object.assign(b, { profileId: id, error: null, elapsedS: 0, listeners: null, bytesSent: 0, overruns: 0, reconnects: 0 });
+      log('info', `Connecting to ${p.host}:${p.port}${p.mount} (${p.format === 'mp3' ? 'MP3' : 'Opus'} ${p.bitrate} kbps)`);
       connect(false);
     },
     stream_stop: () => {
       clearTimeout(timer);
-      Object.assign(b, { state: 'idle', profileId: null, error: null, elapsedS: 0, listeners: null });
+      Object.assign(b, { state: 'idle', profileId: null, error: null, elapsedS: 0, listeners: null, kbps: 0, bufferMs: 0, connectedAtMs: null });
+      log('info', 'Stream stopped');
     },
+    broadcast_log_clear: () => { b.log = []; },
     stream_set_title: ({ text }) => {
       manualTitle = String(text).trim();
       setTitle();
@@ -245,8 +261,21 @@ export function broadcastDemo(b: BroadcastView, k: DecksView, push: () => void) 
     if (b.state === 'live') {
       b.elapsedS += dt;
       liveFor += dt;
-      if (Math.floor(liveFor / 10) !== Math.floor((liveFor - dt) / 10))
-        b.listeners = Math.max(0, (b.listeners ?? 0) + Math.round(Math.sin(t / 7000) * 2));
+      const crossed = (every: number) => Math.floor(liveFor / every) !== Math.floor((liveFor - dt) / every);
+      if (crossed(10)) {
+        const n = Math.max(0, (b.listeners ?? 0) + Math.round(Math.sin(t / 7000) * 2));
+        if (n !== b.listeners) log('info', `Listeners: ${n}`);
+        b.listeners = n;
+      }
+      const target = b.profiles.find((p) => p.id === b.profileId)?.bitrate ?? 128;
+      b.kbps = target * (1 + 0.05 * Math.sin(t / 900) + 0.03 * Math.sin(t / 233));
+      b.bytesSent = (b.bytesSent ?? 0) + (b.kbps * 1000 / 8) * dt;
+      b.bufferMs = 180 + 60 * Math.sin(t / 1300);
+      if (crossed(25)) { // a scripted encoder hiccup twice a minute
+        b.overruns = (b.overruns ?? 0) + 1;
+        b.bufferMs = 950;
+        log('warn', 'Send buffer overrun: 120 ms of audio dropped');
+      }
       if (liveFor > 60) drop(); // a demo server that hangs up once a minute
     }
     let music = 0;
@@ -275,12 +304,14 @@ export function broadcastDemo(b: BroadcastView, k: DecksView, push: () => void) 
     music = Math.max(music, voices ? Math.min(1, (0.3 + 0.15 * voices) * wobble(t, 0.7)) : 0);
     let voice = 0;
     b.inputs.forEach((x, i) => {
-      const lv = x.status === 'ok' ? 0.5 * wobble(t * 1.3, i + 0.4) : 0;
+      // the first input clips for 100 ms every 11 s
+      const lv = x.status === 'ok' ? (i === 0 && t % 11000 < 100 ? 1 : 0.5 * wobble(t * 1.3, i + 0.4)) : 0;
       x.level = { l: lv, r: x.channels[1] == null ? lv : lv * 0.9 };
       if (x.toProgram && !x.mute) voice = Math.max(voice, lv * x.volume);
     });
     const duck = b.inputs.some((x) => x.talkover && !x.mute && x.level.l > 0.1) ? 10 ** (b.duckDb / 20) : 1;
-    const p = Math.min(1, Math.max(music * duck, voice) * b.programVolume);
+    let p = Math.min(1, Math.max(music * duck, voice) * b.programVolume);
+    if (p > 0 && t % 7000 < 120) p = 1; // an occasional clip on air
     b.programPeak = { l: p, r: p * 0.95 };
   }
 
