@@ -527,6 +527,11 @@ impl Controller {
         self.decks.last_title.as_deref()
     }
 
+    /// Files currently loaded on a deck.
+    pub(super) fn deck_paths(&self) -> Vec<String> {
+        self.decks.decks.iter().filter_map(|d| d.path.clone()).collect()
+    }
+
     pub(super) fn is_deck_voice(&self, voice: u64) -> bool {
         self.decks.by_voice(voice).is_some()
     }

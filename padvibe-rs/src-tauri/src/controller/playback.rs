@@ -216,6 +216,22 @@ impl Controller {
         self.forget_all_cursors();
     }
 
+    /// Stops every pad voice at once but leaves deck voices (possibly on air) playing.
+    pub fn stop_pads(&mut self) {
+        let decks = self.deck_paths();
+        let paths: Vec<String> = self.tracks.keys().filter(|p| !decks.contains(p)).cloned().collect();
+        for p in &paths {
+            self.engine.stop_path(p);
+        }
+        for (p, t) in self.tracks.iter_mut() {
+            if !decks.contains(p) {
+                t.phase = Phase::Stopped;
+                t.position = 0.0;
+            }
+        }
+        self.dirty = true;
+    }
+
     /// Fades every voice out over 800 ms (a `stopAll` pad).
     pub fn stop_all_fade(&mut self) {
         self.engine.fade_out_all(PANIC_FADE_MS);
@@ -313,7 +329,7 @@ impl Controller {
         if i >= self.groups.len() {
             return Err(CtlError::InvalidIndex);
         }
-        self.stop_all();
+        self.stop_pads();
         self.active = i;
         self.switch_guard_until = Some(self.clock.now() + SWITCH_GUARD);
         self.sanitize_current_bank();

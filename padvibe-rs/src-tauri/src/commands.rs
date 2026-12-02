@@ -47,7 +47,7 @@ pub fn stop_pad(core: Shared<'_>, i: usize) -> Res {
 
 #[tauri::command(async)]
 pub fn stop_all(core: Shared<'_>) -> Res {
-    core.with(|c| c.stop_all())
+    core.with(|c| c.stop_pads())
 }
 
 /// Key-up / note-off: stops a `hold` pad, a no-op for the other modes.
