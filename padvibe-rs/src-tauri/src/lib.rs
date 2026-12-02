@@ -16,6 +16,7 @@ pub mod storage;
 pub mod timer;
 pub mod trigger_id;
 pub mod audio;
+pub mod stream;
 pub mod windows;
 
 pub use app::run;
