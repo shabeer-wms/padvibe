@@ -132,6 +132,7 @@
       <div><dt>Sent</dt><dd aria-label="Data sent">{dash(b?.bytesSent, (v) => (v < 1e6 ? `${Math.round(v / 1e3)} KB` : `${(v / 1e6).toFixed(1)} MB`))}</dd></div>
       <div><dt>Reconnects</dt><dd aria-label="Reconnects">{dash(b?.reconnects)}</dd></div>
       <div><dt>Buffer</dt><dd aria-label="Buffer">{dash(b?.bufferMs, (v) => `${Math.round(v)} ms`)}</dd></div>
+      <div title="Time from the mixer to the server: Program buffer plus about 50 ms encoder lookahead. Server and player buffering come on top."><dt>Send delay</dt><dd aria-label="Send delay">{dash(b?.bufferMs, (v) => `~${Math.round(v + 50)} ms`)}</dd></div>
       <div class:warn={(b?.overruns ?? 0) > 0}><dt>Overruns</dt><dd aria-label="Overruns">{dash(b?.overruns)}</dd></div>
     </dl>
   </header>
