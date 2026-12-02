@@ -300,6 +300,7 @@ pub fn select_audio_device(core: Shared<'_>, name: Option<String>) -> Res {
 
 #[tauri::command(async)]
 pub fn refresh_audio_devices(core: Shared<'_>) -> Res {
+    crate::audio::cpal_sink::want_asio(); // the user asked for the full list
     core.with(|c| c.refresh_audio_devices())
 }
 

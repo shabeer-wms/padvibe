@@ -29,6 +29,20 @@ pub struct CpalSinkFactory;
 /// The host whose devices have plain names; None is the platform default.
 static SELECTED_HOST: Mutex<Option<cpal::HostId>> = Mutex::new(None);
 
+/// Listing ASIO loads every installed driver, which a bad driver can crash, so someone using only
+/// WASAPI must never pay for it: ASIO is listed once it is the driver, an ASIO device is opened,
+/// or the user presses Query devices.
+static ASIO_WANTED: AtomicBool = AtomicBool::new(false);
+
+pub fn want_asio() {
+    ASIO_WANTED.store(true, Relaxed);
+}
+
+/// Whether a listing should include host `id`.
+fn lists(id_is_asio: bool, id_is_selected: bool, wanted: bool) -> bool {
+    !id_is_asio || id_is_selected || wanted
+}
+
 /// The host named `name` among `available` ("default", unknown or unavailable: None).
 fn resolve_host(name: &str, available: &[cpal::HostId]) -> Option<cpal::HostId> {
     available.iter().copied().find(|h| h.name().eq_ignore_ascii_case(name))
@@ -70,7 +84,11 @@ fn locate(name: &str) -> (cpal::HostId, String) {
     let ids = cpal::available_hosts();
     let names: Vec<&str> = ids.iter().map(|h| h.name()).collect();
     let (i, bare) = split_host(name, &names);
-    (i.map_or_else(selected_host, |i| ids[i]), bare.to_string())
+    let id = i.map_or_else(selected_host, |i| ids[i]);
+    if is_asio(id) {
+        want_asio();
+    }
+    (id, bare.to_string())
 }
 
 fn device_name(d: &cpal::Device) -> String {
@@ -165,6 +183,9 @@ fn list_all(input: bool) -> Vec<DeviceInfo> {
     let selected = selected_host();
     let mut out = Vec::new();
     for id in cpal::available_hosts() {
+        if !lists(is_asio(id), id == selected, ASIO_WANTED.load(Relaxed)) {
+            continue;
+        }
         // ASIO has no default input.
         let default = match (id == selected, input) {
             (false, _) => None,
@@ -497,6 +518,14 @@ impl OutputSink for CpalSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asio_is_listed_only_when_selected_or_asked_for() {
+        assert!(lists(false, false, false));
+        assert!(!lists(true, false, false));
+        assert!(lists(true, true, false));
+        assert!(lists(true, false, true));
+    }
 
     #[test]
     fn unknown_host_falls_back_to_default() {

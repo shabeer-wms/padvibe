@@ -87,7 +87,7 @@
       {#if hosts.includes('ASIO')}
         <div class="d-hint">
           Only one ASIO driver can be open at a time: use the same ASIO device for every ASIO input and output. WASAPI
-          devices can be used beside it.
+          devices can be used beside it. If ASIO devices are missing from the lists, press Query devices.
         </div>
       {/if}
     </div>
