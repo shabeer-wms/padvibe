@@ -20,6 +20,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: padvibe-rs/src-tauri
+      # cpal's own SDK download breaks on PowerShell 7 (ExtractToDirectory), so fetch it here.
+      # The SDK is downloaded under Steinberg's licence and is never committed or uploaded.
+      - name: Fetch the ASIO SDK
+        shell: bash
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/asiosdk.zip" https://www.steinberg.net/asiosdk
+          mkdir "$RUNNER_TEMP/asio_unzip"
+          tar -xf "$RUNNER_TEMP/asiosdk.zip" -C "$RUNNER_TEMP/asio_unzip"
+          sdk=$(find "$RUNNER_TEMP/asio_unzip" -maxdepth 2 -type d -name common | head -1 | xargs dirname)
+          test -d "$sdk/host" || { echo "ASIO SDK layout not found"; ls -R "$RUNNER_TEMP/asio_unzip" | head -30; exit 1; }
+          echo "CPAL_ASIO_DIR=$(cygpath -w "$sdk")" >> "$GITHUB_ENV"
       - name: Install UI dependencies
         working-directory: padvibe-rs/ui
         run: npm ci
