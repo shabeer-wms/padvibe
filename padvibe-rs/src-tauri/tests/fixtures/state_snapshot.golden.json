@@ -47,7 +47,11 @@
     "bufferFrames": 256,
     "padRemaining": true,
     "globalHotkeys": false,
-    "audioHost": "default"
+    "audioHost": "default",
+    "sampleRate": null,
+    "mainChannels": null,
+    "booth": { "device": null, "channels": null },
+    "deckOutputs": [{ "device": null, "channels": null }]
   },
   "masterVolume": 1.0,
   "audioDevices": [{ "id": 0, "name": "Null Output", "channels": 2, "isDefault": true, "isSelected": true }],

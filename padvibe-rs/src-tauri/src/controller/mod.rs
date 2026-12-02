@@ -34,6 +34,7 @@ mod devices;
 mod faders;
 mod library;
 mod midi;
+mod outputs;
 mod pads;
 mod playback;
 mod settings;
@@ -41,6 +42,7 @@ mod settings;
 pub use broadcast::{BroadcastView, InputArg, InputDeviceView, InputView, Keychain, LogEntry, MemorySecrets, SecretStore, StereoLevel, StreamProfileView};
 pub use decks::{deck_gain, DeckLevel, DeckView, DecksView};
 pub use library::is_supported_audio;
+pub use outputs::stored_sample_rate;
 pub use settings::{apply_stored_audio_host, stored_buffer_frames};
 
 /// A start the engine has not confirmed by then is cancelled.
@@ -208,6 +210,7 @@ pub struct Controller {
     master_volume: f64,
     buffer_frames: u32,
     audio_host: String,
+    outputs: outputs::Outputs,
     /// Master levels of the latest engine snapshot.
     levels: LevelsSnapshot,
 
@@ -273,6 +276,7 @@ impl Controller {
         let settings = storage.load_settings()?;
         let buffer_frames = settings::stored_buffer_frames(&storage);
         let audio_host = settings::stored_audio_host(&storage);
+        let outputs = outputs::Outputs::load(&storage);
         let decks = decks::Decks::load(&storage)?;
         let broadcast = broadcast::Broadcast::load(&storage, clock.clone())?;
         let mut ctl = Controller {
@@ -288,6 +292,7 @@ impl Controller {
             master_volume: 1.0,
             buffer_frames,
             audio_host,
+            outputs,
             levels: LevelsSnapshot::default(),
             tracks: HashMap::new(),
             voices: Vec::new(),
@@ -321,6 +326,7 @@ impl Controller {
             broadcast,
         };
         ctl.apply_broadcast_to_engine();
+        ctl.apply_outputs();
         Ok(ctl)
     }
 
@@ -435,6 +441,10 @@ impl Controller {
                 audio_host: self.audio_host.clone(),
                 pad_remaining: s.pad_remaining,
                 global_hotkeys: s.global_hotkeys,
+                sample_rate: self.outputs.sample_rate,
+                main_channels: self.outputs.main_channels,
+                booth: self.outputs.booth.clone(),
+                deck_outputs: self.outputs.decks.to_vec(),
             },
             master_volume: self.master_volume,
             audio_devices: self

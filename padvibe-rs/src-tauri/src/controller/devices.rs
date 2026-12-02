@@ -76,6 +76,8 @@ impl Controller {
 
     fn apply_global_device(&mut self, name: Option<String>) {
         self.engine.select_device(name.clone());
+        // The channel pair belongs to the old device.
+        let _ = self.set_setting("mainChannels", "");
         self.settings.selected_audio_device_id =
             name.as_ref().and_then(|n| self.devices.iter().find(|d| d.name == *n)).map(|d| d.id);
         self.settings.selected_audio_device_name = name;

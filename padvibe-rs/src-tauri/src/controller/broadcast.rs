@@ -254,13 +254,12 @@ pub(super) struct Broadcast {
     buffered: u64,
 }
 
-fn parse_pair(v: &str) -> Option<[u32; 2]> {
-    let v = v.trim().trim_start_matches('[').trim_end_matches(']');
-    let (a, b) = v.split_once(',')?;
-    Some([a.trim().parse().ok()?, b.trim().parse().ok()?])
-}
-
 impl Broadcast {
+    /// The headphone device and channel pair.
+    pub(super) fn cue(&self) -> (Option<String>, Option<[u32; 2]>) {
+        (self.cue_device.clone(), self.cue_channels)
+    }
+
     pub(super) fn load(storage: &Storage, clock: Arc<dyn Clock>) -> Result<Broadcast, StorageError> {
         let get = |k: &str| storage.get_setting(k).ok().flatten();
         let num = |k: &str| get(k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
@@ -272,7 +271,7 @@ impl Broadcast {
             duck_db: num("duckDb").map_or(DUCK_DB, |v| v.clamp(-30.0, 0.0)),
             auto_connect: get("autoConnect").as_deref() == Some("true"),
             cue_device: get("cueDevice").filter(|v| !v.is_empty()),
-            cue_channels: get("cueChannels").and_then(|v| parse_pair(&v)),
+            cue_channels: get("cueChannels").and_then(|v| outputs::parse_pair(&v)),
             secrets: Arc::new(Keychain),
             tap: None,
             tap_rate: 0,
@@ -824,7 +823,7 @@ impl Controller {
                     b.cue_channels = None;
                     Ok(String::new())
                 }
-                v => parse_pair(v).ok_or(CtlError::InvalidValue).map(|p| {
+                v => outputs::parse_pair(v).ok_or(CtlError::InvalidValue).map(|p| {
                     b.cue_channels = Some(p);
                     format!("{},{}", p[0], p[1])
                 }),
@@ -833,6 +832,9 @@ impl Controller {
         };
         let r = stored.map(|v| self.saved("settings", self.storage.set_setting(key, &v)));
         if r.is_ok() {
+            if key.starts_with("cue") {
+                self.apply_cue();
+            }
             self.dirty = true;
         }
         Some(r)

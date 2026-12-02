@@ -14,7 +14,7 @@ use crate::audio::cpal_sink::CpalSinkFactory;
 use crate::audio::engine::{Engine, EngineSettings};
 use crate::audio::sink::SinkFactory;
 use crate::clock::SystemClock;
-use crate::controller::{apply_stored_audio_host, stored_buffer_frames, Controller};
+use crate::controller::{apply_stored_audio_host, stored_buffer_frames, stored_sample_rate, Controller};
 use crate::events::{Outbox, TauriEmitter, Throttle, LEVELS_EVERY};
 use crate::midi::{MidiPorts, MidirPorts};
 use crate::snapshot::Emitter;
@@ -47,8 +47,8 @@ impl Core {
     /// Starts a new engine with the stored buffer size and swaps it in. Blocks while the old
     /// engine closes its streams (up to its deadline): call it off the main thread.
     pub fn restart_engine(&self) -> Result<(), String> {
-        let buffer_frames = self.with(|c| c.buffer_frames())?;
-        let engine = Engine::start(self.factory.clone(), EngineSettings { buffer_frames, ..Default::default() })
+        let (buffer_frames, sample_rate) = self.with(|c| (c.buffer_frames(), c.sample_rate()))?;
+        let engine = Engine::start(self.factory.clone(), EngineSettings { buffer_frames, sample_rate, ..Default::default() })
             .map_err(|e| e.to_string())?;
         let old = self.with(|c| c.replace_engine(engine))?;
         drop(old); // outside the lock
@@ -97,7 +97,7 @@ pub fn boot(
     };
     apply_stored_audio_host(&storage); // before any engine opens a device
     let buffer_frames = stored_buffer_frames(&storage);
-    let engine = Engine::start(factory.clone(), EngineSettings { buffer_frames, ..Default::default() }).map_err(|e| e.to_string())?;
+    let engine = Engine::start(factory.clone(), EngineSettings { buffer_frames, sample_rate: stored_sample_rate(&storage), ..Default::default() }).map_err(|e| e.to_string())?;
     let clock = Arc::new(SystemClock);
     let mut ctl = match Controller::new(storage, engine.clone(), engine.events(), emitter.clone(), clock.clone()) {
         Ok(c) => c,

@@ -250,10 +250,13 @@ impl Controller {
     fn start_deck(&mut self, d: usize, from: f64, fade_in_ms: u32) {
         let g = self.deck_gain_of(d);
         let cue = if self.decks.decks[d].to_cue { self.cue_route() } else { None };
+        let (device_name, output_channels) = self.deck_output(d);
         let deck = &self.decks.decks[d];
         let path = deck.path.clone().expect("a deck starts only with a track");
         let voice = self.engine.play(PlayRequest {
             path,
+            device_name,
+            output_channels,
             volume: g,
             filter_hz: 20_000.0,
             start_seconds: from,
@@ -379,12 +382,21 @@ impl Controller {
         self.engine.set_program_send(path, deck.to_program, g);
     }
 
-    /// The `cueDevice` / `cueChannels` settings (channels as a JSON list of 0-based numbers).
+    /// The headphones: the `cueDevice` / `cueChannels` settings.
     fn cue_route(&self) -> Option<CueRoute> {
-        let get = |k: &str| self.storage.get_setting(k).ok().flatten();
-        let device = get("cueDevice").filter(|d| !d.trim().is_empty())?;
-        let channels = get("cueChannels").and_then(|c| serde_json::from_str::<Option<Vec<u32>>>(&c).ok().flatten());
-        Some(CueRoute { device, channels })
+        let (device, channels) = self.broadcast.cue();
+        let device = device.filter(|d| !d.trim().is_empty())?;
+        Some(CueRoute { device, channels: channels.map(|p| p.to_vec()) })
+    }
+
+    /// New headphones: playing cued decks move their copy there.
+    pub(super) fn apply_cue(&mut self) {
+        let cue = self.cue_route();
+        for deck in self.decks.decks.iter().filter(|d| d.to_cue && d.playing()) {
+            if let Some(path) = &deck.path {
+                self.engine.set_cue(path, cue.clone());
+            }
+        }
     }
 
     // ---- playlists ----

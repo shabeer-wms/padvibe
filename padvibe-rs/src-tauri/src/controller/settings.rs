@@ -50,6 +50,9 @@ impl Controller {
         if let Some(r) = self.set_broadcast_setting(key, value) {
             return r;
         }
+        if let Some(r) = self.set_output_setting(key, value) {
+            return r;
+        }
         let s = &mut self.settings;
         match key {
             "themeMode" => {
@@ -97,6 +100,7 @@ impl Controller {
                     // Device names are per host: the old choice means nothing on the new one.
                     self.settings.selected_audio_device_name = None;
                     self.saved("settings", self.storage.save_settings(&self.settings));
+                    self.forget_outputs();
                 }
                 self.dirty = true;
                 return Ok(());
@@ -116,6 +120,11 @@ impl Controller {
     /// The buffer size the next engine starts with.
     pub fn buffer_frames(&self) -> u32 {
         self.buffer_frames
+    }
+
+    /// The sample rate the next engine starts with (None: auto).
+    pub fn sample_rate(&self) -> Option<u32> {
+        self.outputs.sample_rate
     }
 
     /// Master levels from the latest engine snapshot (refreshed by `tick`).
@@ -142,6 +151,7 @@ impl Controller {
         self.levels = LevelsSnapshot::default();
         self.engine.set_master_volume(gain(self.master_volume));
         self.apply_broadcast_to_engine();
+        self.apply_outputs();
         self.apply_stored_device();
         self.dirty = true;
         old

@@ -82,6 +82,21 @@ pub struct SettingsView {
     pub global_hotkeys: bool,
     /// "default" or a host name from `audioHosts`.
     pub audio_host: String,
+    /// None: "auto" (each device's default). `engine.sampleRate` is the actual rate.
+    pub sample_rate: Option<u32>,
+    /// The main output's 0-based channel pair; None: the first channels.
+    pub main_channels: Option<[u32; 2]>,
+    /// No device: no booth.
+    pub booth: OutputView,
+    /// One per possible deck (4); no device: the main output.
+    pub deck_outputs: Vec<OutputView>,
+}
+
+/// An output choice: a device and a 0-based channel pair on it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct OutputView {
+    pub device: Option<String>,
+    pub channels: Option<[u32; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
