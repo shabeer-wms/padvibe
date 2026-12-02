@@ -8,6 +8,9 @@ struct FakePorts {
     opened: Mutex<Vec<String>>,
     closed: Mutex<Vec<String>>,
     senders: Mutex<Vec<Sender<MidiMessage>>>,
+    list_error: Mutex<bool>,
+    list_calls: Mutex<usize>,
+    refuse: Mutex<Vec<String>>,
 }
 
 struct FakeConn {
@@ -26,11 +29,16 @@ impl Drop for FakeConn {
 struct FakeHandle(Arc<FakePorts>);
 
 impl MidiPorts for FakeHandle {
-    fn list(&self) -> Vec<String> {
-        self.0.devices.lock().unwrap().clone()
+    fn list(&self) -> Result<Vec<String>, String> {
+        *self.0.list_calls.lock().unwrap() += 1;
+        if *self.0.list_error.lock().unwrap() {
+            return Err("enumeration failed".into());
+        }
+        Ok(self.0.devices.lock().unwrap().clone())
     }
     fn connect(&self, name: &str, tx: Sender<MidiMessage>) -> Result<Box<dyn MidiConnection>, String> {
-        if !self.list().iter().any(|d| d == name) {
+        let devs = self.0.devices.lock().unwrap().clone();
+        if !devs.iter().any(|d| d == name) || self.0.refuse.lock().unwrap().iter().any(|d| d == name) {
             return Err(format!("no such port: {name}"));
         }
         self.0.opened.lock().unwrap().push(name.to_string());
@@ -42,7 +50,8 @@ impl MidiPorts for FakeHandle {
 fn setup(devs: &[&str]) -> (Arc<FakePorts>, MidiManager, std::sync::mpsc::Receiver<MidiMessage>) {
     let fake = Arc::new(FakePorts::default());
     *fake.devices.lock().unwrap() = devs.iter().map(|s| s.to_string()).collect();
-    let (m, rx) = MidiManager::new(Arc::new(FakeHandle(fake.clone())));
+    let (mut m, rx) = MidiManager::new(Arc::new(FakeHandle(fake.clone())));
+    m.poll();
     (fake, m, rx)
 }
 
@@ -156,6 +165,53 @@ fn device_name_with_unicode_and_spaces_connects() {
     m.connect(name).unwrap();
     assert_eq!(*fake.opened.lock().unwrap(), vec![name]);
     assert!(m.devices()[0].connected);
+}
+
+#[test]
+fn parse_rejects_data_bytes_above_127() {
+    assert_eq!(parse(&[0x90, 0x80, 100]), None);
+    assert_eq!(parse(&[0x90, 60, 0x80]), None);
+    assert_eq!(parse(&[0xB0, 7, 0xFF]), None);
+    assert_eq!(parse(&[0xC0, 0x90]), None);
+    assert_eq!(parse(&[0xD0, 0x80]), None);
+    assert_eq!(parse(&[0xE0, 0x7F, 0x80]), None);
+    assert_eq!(parse(&[0x90, 0x7F, 0x7F]), msg(MidiMsgKind::NoteOn, 0, 127, 127));
+}
+
+#[test]
+fn list_error_keeps_last_list_and_connection() {
+    let (fake, mut m, _rx) = setup(&["Pad"]);
+    m.connect("Pad").unwrap();
+    *fake.list_error.lock().unwrap() = true;
+    assert_eq!(m.poll(), vec!["Pad"]);
+    assert!(fake.closed.lock().unwrap().is_empty());
+    assert!(m.devices()[0].connected);
+    *fake.list_error.lock().unwrap() = false;
+    assert_eq!(m.poll(), vec!["Pad"]);
+    assert_eq!(fake.opened.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn failed_connect_keeps_previous_connection_and_remembered() {
+    let (fake, mut m, _rx) = setup(&["A", "B"]);
+    m.connect("A").unwrap();
+    fake.refuse.lock().unwrap().push("B".into());
+    assert!(m.connect("B").is_err());
+    assert!(fake.closed.lock().unwrap().is_empty());
+    assert_eq!(m.remembered(), Some("A"));
+    assert!(m.devices().iter().any(|d| d.name == "A" && d.connected));
+    // reconnecting the connected device does not open it twice
+    m.connect("A").unwrap();
+    assert_eq!(fake.opened.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn devices_uses_the_last_polled_list() {
+    let (fake, m, _rx) = setup(&["A"]);
+    let calls = *fake.list_calls.lock().unwrap();
+    set_devices(&fake, &["A", "B"]);
+    assert_eq!(m.devices().len(), 1);
+    assert_eq!(*fake.list_calls.lock().unwrap(), calls);
 }
 
 #[test]

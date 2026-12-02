@@ -35,8 +35,8 @@ impl MidiMessage {
     }
 }
 
-/// Parses one raw MIDI message. SysEx, system common/realtime, running status
-/// and truncated input yield `None`.
+/// Parses one raw MIDI message. SysEx, system common/realtime, running status,
+/// data bytes above 127 and truncated input yield `None`.
 pub fn parse(bytes: &[u8]) -> Option<MidiMessage> {
     let status = *bytes.first()?;
     if !(0x80..0xF0).contains(&status) {
@@ -44,11 +44,17 @@ pub fn parse(bytes: &[u8]) -> Option<MidiMessage> {
     }
     let channel = status & 0x0F;
     let d1 = *bytes.get(1)?;
+    if d1 > 0x7F {
+        return None;
+    }
     let (kind, number, value) = match status >> 4 {
         0xC => (MidiMsgKind::ProgramChange, d1, 0),
         0xD => (MidiMsgKind::ChannelAftertouch, 0, d1),
         hi => {
             let d2 = *bytes.get(2)?;
+            if d2 > 0x7F {
+                return None;
+            }
             let kind = match hi {
                 0x8 => MidiMsgKind::NoteOff,
                 0x9 if d2 == 0 => MidiMsgKind::NoteOff,
@@ -67,7 +73,8 @@ pub fn parse(bytes: &[u8]) -> Option<MidiMessage> {
 pub trait MidiConnection: Send {}
 
 pub trait MidiPorts: Send + Sync {
-    fn list(&self) -> Vec<String>;
+    /// `Err` when the ports cannot be enumerated (not the same as "no devices").
+    fn list(&self) -> Result<Vec<String>, String>;
     fn connect(&self, name: &str, tx: Sender<MidiMessage>) -> Result<Box<dyn MidiConnection>, String>;
 }
 
@@ -82,12 +89,14 @@ pub struct MidiManager {
     tx: Sender<MidiMessage>,
     conn: Option<(String, Box<dyn MidiConnection>)>,
     remembered: Option<String>,
+    /// The device list of the last successful `poll`.
+    list: Vec<String>,
 }
 
 impl MidiManager {
     pub fn new(ports: Arc<dyn MidiPorts>) -> (Self, Receiver<MidiMessage>) {
         let (tx, rx) = channel();
-        (Self { ports, tx, conn: None, remembered: None }, rx)
+        (Self { ports, tx, conn: None, remembered: None, list: Vec::new() }, rx)
     }
 
     /// Device to (re)connect to whenever it is present and nothing is connected.
@@ -100,9 +109,16 @@ impl MidiManager {
     }
 
     /// Call every 2 s: drops a connection whose device vanished, reconnects the
-    /// remembered device when present, returns the current device names.
+    /// remembered device when present, returns the current device names. A failed
+    /// enumeration keeps the last list and the connection.
     pub fn poll(&mut self) -> Vec<String> {
-        let list = self.ports.list();
+        let list = match self.ports.list() {
+            Ok(list) => list,
+            Err(e) => {
+                tracing::debug!("listing midi ports failed: {e}");
+                return self.list.clone();
+            }
+        };
         if self.conn.as_ref().is_some_and(|(n, _)| !list.contains(n)) {
             self.conn = None;
         }
@@ -113,12 +129,17 @@ impl MidiManager {
                 }
             }
         }
+        self.list = list.clone();
         list
     }
 
+    /// Opens the new port before closing the old one, so a failure keeps the old connection
+    /// (and `remembered`). Connecting to the connected device is a no-op (a port may not be
+    /// opened twice on some platforms).
     pub fn connect(&mut self, name: &str) -> Result<(), String> {
-        self.conn = None; // close the previous port first (a port may not be opened twice)
-        self.open(name)?;
+        if self.conn.as_ref().is_none_or(|(n, _)| n != name) {
+            self.open(name)?;
+        }
         self.remembered = Some(name.to_string());
         Ok(())
     }
@@ -129,13 +150,10 @@ impl MidiManager {
         self.remembered = None;
     }
 
+    /// The list of the last `poll` (does not enumerate).
     pub fn devices(&self) -> Vec<MidiDeviceInfo> {
         let current = self.conn.as_ref().map(|(n, _)| n.as_str());
-        self.ports
-            .list()
-            .into_iter()
-            .map(|name| MidiDeviceInfo { connected: current == Some(name.as_str()), name })
-            .collect()
+        self.list.iter().map(|name| MidiDeviceInfo { connected: current == Some(name.as_str()), name: name.clone() }).collect()
     }
 
     fn open(&mut self, name: &str) -> Result<(), String> {
@@ -145,7 +163,7 @@ impl MidiManager {
     }
 }
 
-/// Real implementation on midir. Errors (e.g. CoreMIDI unavailable) list as no devices.
+/// Real implementation on midir.
 pub struct MidirPorts;
 
 impl MidirPorts {
@@ -164,11 +182,9 @@ struct MidirConn(#[allow(dead_code)] midir::MidiInputConnection<()>);
 impl MidiConnection for MidirConn {}
 
 impl MidiPorts for MidirPorts {
-    fn list(&self) -> Vec<String> {
-        match midir::MidiInput::new("padvibe-list") {
-            Ok(input) => input.ports().iter().filter_map(|p| input.port_name(p).ok()).collect(),
-            Err(_) => Vec::new(),
-        }
+    fn list(&self) -> Result<Vec<String>, String> {
+        let input = midir::MidiInput::new("padvibe-list").map_err(|e| e.to_string())?;
+        Ok(input.ports().iter().filter_map(|p| input.port_name(p).ok()).collect())
     }
 
     fn connect(&self, name: &str, tx: Sender<MidiMessage>) -> Result<Box<dyn MidiConnection>, String> {
