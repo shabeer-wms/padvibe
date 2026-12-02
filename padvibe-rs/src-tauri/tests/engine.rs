@@ -187,6 +187,7 @@ fn req(path: &str) -> PlayRequest {
         filter_type: FilterType::None,
         filter_hz: 20000.0,
         start_seconds: 0.0,
+        ..Default::default()
     }
 }
 
@@ -532,8 +533,10 @@ fn render_callback_never_allocates_or_frees() {
     r.h.stop_path(&long); // three Removes
     let stopped: HashSet<u64> = [r.finished(), r.finished(), r.finished()].into();
     assert_eq!(stopped, [w, a, b].into());
-    let d = r.h.play(req(&long));
+    // A trimmed region with fades, and a commanded fade-out applied in the measured pump.
+    let d = r.h.play(PlayRequest { start_seconds: 0.1, end_seconds: Some(0.9), fade_in_ms: 50, fade_out_ms: 50, ..req(&long) });
     r.started(d);
+    r.h.fade_out_path(&long, 200);
     r.h.set_looping(&long, true);
     r.h.set_volume(&long, 0.5);
     r.h.set_filter(&long, FilterType::LowPass, 2000.0);
@@ -737,4 +740,216 @@ fn engine_panic_reports_error_and_marks_the_handle_dead() {
     let running = r.h.running_flag();
     drop(r);
     assert!(!running.load(Ordering::SeqCst));
+}
+
+// ---- trim, fades and silence analysis (pad features) ----
+
+fn write_wav_fn(path: &Path, rate: u32, frames: usize, f: impl Fn(usize) -> f32) {
+    let spec = hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for i in 0..frames {
+        w.write_sample(f(i)).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+fn started_duration(r: &Rig, id: u64) -> f64 {
+    match r.next_adopting() {
+        EngineEvent::VoiceStarted { voice, duration_s, .. } if voice == id => duration_s,
+        e => panic!("expected VoiceStarted({id}), got {e:?}"),
+    }
+}
+
+fn finished_at(e: EngineEvent) -> (u64, f64, bool) {
+    match e {
+        EngineEvent::VoiceFinished { voice, position_s, ended, .. } => (voice, position_s, ended),
+        e => panic!("expected VoiceFinished, got {e:?}"),
+    }
+}
+
+const BLOCK_S: f64 = 256.0 / RATE as f64;
+
+#[test]
+fn trimmed_region_plays_start_to_end_exactly_with_absolute_position() {
+    let r = rig();
+    let p = r.wav("trim.wav", RATE, 0.2);
+    let id = r.h.play(PlayRequest { start_seconds: 0.25, end_seconds: Some(0.5), ..req(&p) });
+    assert!((started_duration(&r, id) - 0.5).abs() < 1e-9, "duration is the region end (absolute)");
+    let first = r.pump(6000);
+    assert_eq!(first[0], 0.0);
+    assert!(first[2..].iter().all(|s| *s != 0.0));
+    let v = r.h.snapshot().voices[0].clone();
+    assert!((v.position_s - 0.375).abs() < 1e-9, "absolute file position: {}", v.position_s);
+    assert!((v.duration_s - 0.5).abs() < 1e-9);
+    let rest = r.pump(10000);
+    // 12000 region frames: 6000 above, 6000 here, then silence to the sample.
+    assert!(rest[..6000 * 2].iter().all(|s| *s != 0.0));
+    assert!(rest[6000 * 2..].iter().all(|s| *s == 0.0));
+    assert_eq!(finished_at(r.next()), (id, 0.5, true));
+}
+
+#[test]
+fn looping_trimmed_region_stays_inside_the_region() {
+    let r = rig();
+    let p = r.wav("loopregion.wav", RATE, 0.2);
+    let id = r.h.play(PlayRequest { start_seconds: 0.25, end_seconds: Some(0.5), looping: true, ..req(&p) });
+    r.started(id);
+    for _ in 0..(RATE / 256) {
+        r.pump(256);
+        let pos = r.h.snapshot().voices[0].position_s;
+        assert!((0.25..=0.5).contains(&pos), "position {pos}");
+    }
+    let last = r.pump(256);
+    assert!(last.iter().all(|s| *s != 0.0), "no gap at the loop point");
+    assert!(r.barrier().is_empty(), "a looping region does not finish");
+}
+
+#[test]
+fn fade_fields_reach_the_voice() {
+    let r = rig();
+    let p = r.wav("fades.wav", RATE, 0.2);
+    let id = r.h.play(PlayRequest { end_seconds: Some(0.5), fade_in_ms: 100, fade_out_ms: 100, ..req(&p) });
+    r.started(id);
+    let out = r.pump(24000);
+    let half = (0.2f32 * 0.5f32.sqrt()).tanh();
+    close(out[2400 * 2], half); // halfway through the 100 ms fade-in
+    close(out[12000 * 2], 0.2f32.tanh());
+    close(out[(24000 - 2400) * 2], half); // halfway through the automatic fade-out
+    assert!(out[23999 * 2] < 0.01, "the tail fades to nothing: {}", out[23999 * 2]);
+    assert_eq!(finished_at(r.next_with(|| drop(r.pump(256)))), (id, 0.5, true));
+}
+
+/// Pumps 256-frame blocks until the output is silent; returns the frames pumped before that.
+fn pump_until_silent(r: &Rig) -> usize {
+    let mut n = 0;
+    while r.pump(256).iter().any(|s| *s != 0.0) {
+        n += 256;
+        assert!(n < RATE * 10, "never went silent");
+    }
+    n
+}
+
+#[test]
+fn fade_out_path_ramps_down_then_finishes_not_ended_at_fade_start() {
+    let r = rig();
+    let p = r.wav("fadeout.wav", RATE * 2, 0.2);
+    let other = r.wav("other.wav", RATE * 2, 0.1);
+    let (id, o) = (r.h.play(req(&p)), r.h.play(req(&other)));
+    r.started(id);
+    r.started(o);
+    r.pump_blocks(RATE / 2);
+    r.h.fade_out_path(&p, 100);
+    assert!(r.barrier().is_empty());
+    let mut quieter = Vec::new();
+    let mut n = 0;
+    loop {
+        let b = r.pump(256);
+        quieter.push(b[0]);
+        n += 256;
+        if (b[b.len() - 2] - 0.1f32.tanh()).abs() < 1e-6 {
+            break; // only the other voice is left
+        }
+        assert!(n < RATE, "fade did not finish");
+    }
+    assert!((4800..=4800 + 512).contains(&n), "fade length {n} frames");
+    assert!(quieter.windows(2).all(|w| w[1] <= w[0] + 1e-6), "monotonic: {quieter:?}");
+    let (v, pos, ended) = finished_at(r.next());
+    assert_eq!((v, ended), (id, false));
+    assert!((pos - 0.5).abs() <= BLOCK_S, "position at fade start: {pos}");
+    assert_eq!(r.h.snapshot().voices.len(), 1, "the other path keeps playing");
+}
+
+#[test]
+fn fade_out_all_finishes_every_voice() {
+    let r = rig();
+    let a = r.wav("a.wav", RATE * 2, 0.2);
+    let b = r.wav("b.wav", RATE * 2, 0.1);
+    let (x, y) = (r.h.play(req(&a)), r.h.play(PlayRequest { looping: true, ..req(&b) }));
+    r.started(x);
+    r.started(y);
+    r.pump_blocks(RATE / 4);
+    r.h.fade_out_all(50);
+    assert!(r.barrier().is_empty());
+    let n = pump_until_silent(&r);
+    assert!(n <= 2400 + 256, "silent within the fade: {n}");
+    let got: HashSet<(u64, bool)> = [finished_at(r.next()), finished_at(r.next())].iter().map(|(v, _, e)| (*v, *e)).collect();
+    assert_eq!(got, [(x, false), (y, false)].into());
+}
+
+#[test]
+fn second_fade_out_does_not_lengthen_the_first() {
+    let r = rig();
+    let p = r.wav("refade.wav", RATE * 2, 0.2);
+    let id = r.h.play(req(&p));
+    r.started(id);
+    r.pump_blocks(RATE / 4);
+    r.h.fade_out_path(&p, 100);
+    r.h.fade_out_path(&p, 3000);
+    r.h.fade_out_all(5000);
+    assert!(r.barrier().is_empty());
+    let n = pump_until_silent(&r);
+    assert!(n <= 4800 + 256, "kept the 100 ms fade: {n}");
+    let (v, pos, ended) = finished_at(r.next());
+    assert_eq!((v, ended), (id, false));
+    assert!((pos - 0.25).abs() <= BLOCK_S, "position of the first fade start: {pos}");
+}
+
+#[test]
+fn stop_during_fade_is_immediate_and_pause_resume_keeps_the_region() {
+    let r = rig();
+    let p = r.wav("pause.wav", RATE * 2, 0.2);
+    let trimmed = |start: f64| PlayRequest { start_seconds: start, end_seconds: Some(1.5), fade_in_ms: 20, fade_out_ms: 20, ..req(&p) };
+    let id = r.h.play(trimmed(0.5));
+    r.started(id);
+    r.pump_blocks(RATE * 3 / 10);
+    r.h.fade_out_path(&p, 1000);
+    r.h.stop_path(&p); // pause: immediate even while fading
+    let (v, pos, ended) = finished_at(r.next());
+    assert_eq!((v, ended), (id, false));
+    assert!((pos - 0.8).abs() <= BLOCK_S, "absolute pause position: {pos}");
+    assert!(r.pump(256).iter().all(|s| *s == 0.0));
+    // Resume: start at the stored absolute position, same region.
+    let id = r.h.play(trimmed(pos));
+    assert!((started_duration(&r, id) - 1.5).abs() < 1e-9, "a resume reports the same duration (region end)");
+    assert!((r.h.snapshot().voices[0].position_s - pos).abs() < 1e-9);
+    r.pump_blocks(RATE);
+    let (v, pos, ended) = finished_at(r.next_with(|| drop(r.pump(256))));
+    assert_eq!((v, pos, ended), (id, 1.5, true));
+}
+
+#[test]
+fn analyze_silence_finds_first_and_last_sound() {
+    let r = rig();
+    let path = r.dir.path().join("tone.wav");
+    // 0.5 s silence, 1 s of a 440 Hz tone, 0.5 s silence.
+    write_wav_fn(&path, RATE as u32, RATE * 2, |i| {
+        if (RATE / 2..RATE * 3 / 2).contains(&i) {
+            0.5 * (2.0 * std::f32::consts::PI * 440.0 * (i - RATE / 2) as f32 / RATE as f32 + 0.3).sin()
+        } else {
+            0.0
+        }
+    });
+    let p = path.to_string_lossy().into_owned();
+    let check = |(first, last): (f64, f64)| {
+        assert!((first - 0.48).abs() <= 0.01, "first {first}");
+        assert!((last - 1.62).abs() <= 0.01, "last {last}");
+    };
+    check(r.h.analyze_silence(&p).unwrap()); // not cached yet: decoded off the engine thread
+    let id = r.h.play(req(&p));
+    r.started(id);
+    check(r.h.analyze_silence(&p).unwrap()); // cached
+    // Sound to the very edges clamps to [0, duration].
+    let edge = r.wav("edge.wav", RATE, 0.3);
+    assert_eq!(r.h.analyze_silence(&edge).unwrap(), (0.0, 1.0));
+}
+
+#[test]
+fn analyze_silence_reports_silent_and_missing_files() {
+    let r = rig();
+    let quiet = r.wav("quiet.wav", RATE, 0.001); // -60 dBFS: below the -48 dBFS threshold
+    assert_eq!(r.h.analyze_silence(&quiet), Err("no sound found".to_string()));
+    let missing = r.dir.path().join("missing.wav").to_string_lossy().into_owned();
+    assert!(r.h.analyze_silence(&missing).is_err());
+    // The engine still answers commands afterwards.
+    assert!(r.barrier().is_empty());
 }

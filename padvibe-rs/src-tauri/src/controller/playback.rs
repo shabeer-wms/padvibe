@@ -72,6 +72,7 @@ impl Controller {
             filter_type: pad.filter_type,
             filter_hz: pad.filter_frequency as f32,
             start_seconds,
+            ..Default::default()
         });
         let t = self.tracks.entry(path).or_default();
         t.outstanding += 1;

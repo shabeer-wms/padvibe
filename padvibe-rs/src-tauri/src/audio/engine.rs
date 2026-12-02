@@ -27,7 +27,7 @@ use super::decode::DecodeError;
 use super::devices::number_devices;
 use super::mixer::{mix_block_smoothed, BlockLevels, MixVoice, Smoothed, Source, VoiceMirror, VoiceParams};
 use super::sink::{DeviceInfo, OutputSink, RenderFn, SinkError, SinkFactory};
-use super::source::CachedSource;
+use super::source::{CachedSource, Region};
 use super::stream_source::StreamSource;
 use crate::model::FilterType;
 
@@ -48,7 +48,14 @@ const NOT_RESPONDING: &str = "output device not responding";
 const DEVICE_LOST: &str = "output device lost";
 const ENGINE_STOPPED: &str = "audio engine stopped";
 
-#[derive(Clone, Debug, PartialEq)]
+/// Times are absolute file seconds. The voice plays `[start_seconds, end_seconds)` (looping voices
+/// loop it; the loop rewinds to `start_seconds`). Everything the engine reports is absolute file
+/// seconds: `position_s` (snapshot, `VoiceFinished`) is the cursor, and `duration_s`
+/// (`VoiceStarted`, snapshot) is the END of the played region (the trim end, clamped to the file;
+/// the file length when untrimmed). So `duration_s - position_s` is always the time left, and a
+/// resume (same request, `start_seconds` = stored position) reports the same duration. The
+/// controller shows `position - trim_start` and region length `duration - trim_start`.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayRequest {
     pub path: String,
     /// None: the system default device.
@@ -60,6 +67,12 @@ pub struct PlayRequest {
     pub filter_type: FilterType,
     pub filter_hz: f32,
     pub start_seconds: f64,
+    /// None: the end of the file.
+    pub end_seconds: Option<f64>,
+    /// Equal-power fade-in on start (0: only the fixed 10 ms anti-click fade).
+    pub fade_in_ms: u32,
+    /// Equal-power fade-out ending at the region end (non-looping voices only; 0: none).
+    pub fade_out_ms: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -120,6 +133,8 @@ enum Cmd {
     Play(u64, PlayRequest),
     StopPath(String),
     StopAll,
+    FadeOut(Option<String>, u32),
+    Analyze(String, Sender<Result<(f64, f64), String>>),
     Seek(String, f64),
     Looping(String, bool),
     Volume(String, f32),
@@ -136,6 +151,7 @@ enum Cmd {
 enum AudioCmd {
     Add(MixVoice),
     Remove(u64),
+    FadeOut(u64, usize),
     Seek(u64, usize),
     Looping(u64, bool),
     Volume(u64, f32),
@@ -173,6 +189,8 @@ struct Entry {
     seq: u64,
     /// `VoiceStarted` was emitted (the callback adopted the voice).
     announced: bool,
+    /// Position when a fade-out was first commanded: reported instead of the cursor.
+    faded_at: Option<f64>,
 }
 
 impl Entry {
@@ -180,6 +198,75 @@ impl Entry {
     fn ended(&self) -> bool {
         self.mirror.seeks_applied() == self.seeks_sent && self.mirror.finished()
     }
+
+    fn position_s(&self) -> f64 {
+        self.mirror.cursor_frames() as f64 / self.rate as f64
+    }
+
+    /// `VoiceFinished` for this entry: a faded-out voice reports where its fade started, not ended.
+    fn finished_event(self) -> EngineEvent {
+        let (position_s, ended) = match self.faded_at {
+            Some(p) => (p, false),
+            None => (self.position_s(), self.ended()),
+        };
+        EngineEvent::VoiceFinished { voice: self.id, path: self.path, position_s, ended }
+    }
+}
+
+fn ms_to_frames(ms: u32, rate: u32) -> usize {
+    (ms as u64 * rate as u64 / 1000) as usize
+}
+
+/// −48 dBFS.
+const SILENCE_THRESHOLD: f32 = 0.003_981_072;
+const SOUND_LEAD_S: f64 = 0.020;
+const SOUND_TAIL_S: f64 = 0.120;
+const ANALYZE_WAIT: Duration = Duration::from_secs(10);
+
+/// First and last sample above the threshold, by interleaved sample index.
+#[derive(Default)]
+struct Scan {
+    samples: usize,
+    first: Option<usize>,
+    last: usize,
+}
+
+impl Scan {
+    fn block(&mut self, b: &[f32]) {
+        if let Some(i) = b.iter().position(|s| s.abs() > SILENCE_THRESHOLD) {
+            self.first.get_or_insert(self.samples + i);
+            let j = b.iter().rposition(|s| s.abs() > SILENCE_THRESHOLD).unwrap_or(i);
+            self.last = self.samples + j;
+        }
+        self.samples += b.len();
+    }
+
+    /// `(first sound - 20 ms, last sound + 120 ms)` in seconds, clamped to the file.
+    fn bounds(&self, channels: u16, rate: u32) -> Result<(f64, f64), String> {
+        let first = self.first.ok_or("no sound found")?;
+        let (ch, r) = (channels.max(1) as usize, rate.max(1) as f64);
+        let secs = |sample: usize| (sample / ch) as f64 / r;
+        let duration = (self.samples / ch) as f64 / r;
+        Ok(((secs(first) - SOUND_LEAD_S).max(0.0), (secs(self.last) + SOUND_TAIL_S).min(duration)))
+    }
+}
+
+/// Runs on its own thread: scans the cached decode, or decodes the file block by block (nothing
+/// is kept, so a long file costs no memory and never blocks the engine loop).
+fn analyze(path: &str, cached: Option<Arc<super::decode::Decoded>>) -> Result<(f64, f64), String> {
+    let mut scan = Scan::default();
+    let (channels, rate) = match cached {
+        Some(d) => {
+            scan.block(&d.samples[..d.frames * d.channels.max(1) as usize]);
+            (d.channels, d.sample_rate)
+        }
+        None => super::decode::decode_blocks(Path::new(path), |b| {
+            scan.block(b);
+            true
+        })
+        .map_err(|e| decode_reason(&e).to_string())?,
+    };
+    scan.bounds(channels, rate)
 }
 
 #[derive(Default)]
@@ -332,6 +419,34 @@ impl EngineHandle {
         self.send(Cmd::StopAll);
     }
 
+    /// Ramps the path's voices to silence over `ms` (equal-power), then finishes them:
+    /// `VoiceFinished { ended: false }` with the position where the fade started. A voice already
+    /// fading keeps the shorter of its remaining time and `ms`. Plays still waiting for their
+    /// device are dropped (`PlayFailed`, `STOPPED_BEFORE_START`). `stop_path` stays immediate.
+    pub fn fade_out_path(&self, path: &str, ms: u32) {
+        self.send(Cmd::FadeOut(Some(path.into()), ms));
+    }
+
+    /// `fade_out_path` for every voice.
+    pub fn fade_out_all(&self, ms: u32) {
+        self.send(Cmd::FadeOut(None, ms));
+    }
+
+    /// `(first_sound_s, last_sound_s)` in file seconds: the first sample above −48 dBFS minus
+    /// 20 ms (min 0) and the last one plus 120 ms (max the duration); `Err("no sound found")`
+    /// for a silent file. The engine thread only looks the path up in its cache; the scan (or a
+    /// block-by-block decode of an uncached file) runs on a helper thread, so stop and seek are
+    /// never starved. Blocks the caller until the answer, at most 10 s.
+    pub fn analyze_silence(&self, path: &str) -> Result<(f64, f64), String> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.send(Cmd::Analyze(path.into(), tx));
+        match rx.recv_timeout(ANALYZE_WAIT) {
+            Ok(r) => r,
+            Err(RecvTimeoutError::Timeout) => Err("audio analysis timed out".into()),
+            Err(RecvTimeoutError::Disconnected) => Err(ENGINE_STOPPED.into()),
+        }
+    }
+
     /// Clamped to `[0, duration]`; clears `finished` on a voice that ended but is not reaped yet.
     pub fn seek_path(&self, path: &str, seconds: f64) {
         self.send(Cmd::Seek(path.into(), seconds));
@@ -376,7 +491,7 @@ impl EngineHandle {
             .map(|e| VoiceInfo {
                 voice: e.id,
                 path: e.path.clone(),
-                position_s: e.mirror.cursor_frames() as f64 / e.rate as f64,
+                position_s: e.position_s(),
                 duration_s: e.duration_s,
                 looping: e.looping,
             })
@@ -650,6 +765,11 @@ impl Render {
                     v.seek(frame);
                 }
             }
+            AudioCmd::FadeOut(id, frames) => {
+                if let Some(v) = self.voice(id) {
+                    v.fade_out(frames);
+                }
+            }
             AudioCmd::Looping(id, on) => {
                 if let Some(v) = self.voice(id) {
                     v.looping = on;
@@ -839,6 +959,29 @@ impl Worker {
                 self.drop_queued(None);
                 self.remove_where(|_| true);
             }
+            Cmd::FadeOut(path, ms) => {
+                self.drop_queued(path.as_deref());
+                let mut t = lock(&self.shared);
+                for e in t.voices.iter_mut().filter(|e| path.as_ref().is_none_or(|p| *p == e.path)) {
+                    if e.faded_at.is_none() {
+                        e.faded_at = Some(e.position_s());
+                    }
+                    if let Some(Slot::Open(d)) = self.devices.get_mut(&e.device) {
+                        d.send(AudioCmd::FadeOut(e.id, ms_to_frames(ms, e.rate)));
+                    }
+                }
+            }
+            Cmd::Analyze(path, reply) => {
+                // ponytail: one short-lived thread per request; detection is a rare, user-driven click.
+                let cached = self.cache.peek(Path::new(&path));
+                let spawned = thread::Builder::new().name("padvibe-analyze".into()).spawn(move || {
+                    let r = catch_unwind(AssertUnwindSafe(|| analyze(&path, cached))).unwrap_or_else(|_| Err("could not analyze this file".into()));
+                    let _ = reply.send(r);
+                });
+                if let Err(e) = spawned {
+                    tracing::error!(error = %e, "cannot spawn the analysis thread"); // the caller sees a disconnect
+                }
+            }
             Cmd::Unload(path) => {
                 self.drop_queued(Some(&path));
                 self.remove_where(|e| e.path == path);
@@ -934,20 +1077,22 @@ impl Worker {
         if dev.in_flight >= MAX_VOICES {
             return Err("too many sounds playing".into());
         }
-        let mut source: Box<dyn Source> = match loaded {
+        let source: Box<dyn Source> = match loaded {
             Loaded::Cached(d) => Box::new(CachedSource::new(d, rate)),
             Loaded::Stream(info) => Box::new(StreamSource::open(info, rate, rate as usize).map_err(|_| "cannot read file")?),
         };
-        let total = source.total_frames();
-        if req.start_seconds.is_finite() && req.start_seconds > 0.0 {
-            source.seek(((req.start_seconds * rate as f64) as usize).min(total));
-        }
+        let frame_at = |s: f64| if s.is_finite() { (s.max(0.0) * rate as f64) as usize } else { 0 };
+        let end = req.end_seconds.filter(|e| e.is_finite()).map(frame_at);
+        let source: Box<dyn Source> = Box::new(Region::new(source, frame_at(req.start_seconds), end));
+        let end_frame = source.total_frames();
         let params = VoiceParams {
             volume: sane_volume(req.volume),
             looping: req.looping,
             out_channels: req.output_channels.clone(),
             filter_type: req.filter_type,
             filter_freq: req.filter_hz,
+            fade_in_frames: ms_to_frames(req.fade_in_ms, rate),
+            fade_out_frames: ms_to_frames(req.fade_out_ms, rate),
         };
         let voice = MixVoice::new(id, source, params, rate);
         let mirror = voice.mirror();
@@ -960,12 +1105,13 @@ impl Worker {
             path: req.path.clone(),
             device: key,
             rate,
-            duration_s: total as f64 / rate as f64,
+            duration_s: end_frame as f64 / rate as f64,
             looping: req.looping,
             mirror,
             seeks_sent: 0,
             seq,
             announced: false,
+            faded_at: None,
         });
         Ok(()) // VoiceStarted follows once the callback adopts the voice (see `announce`)
     }
@@ -1131,10 +1277,10 @@ impl Worker {
         let shown = if key.is_empty() { "default" } else { key };
         tracing::error!(device = %shown, stalled, "output device gone; closing it");
         let reason = if stalled { NOT_RESPONDING } else { DEVICE_LOST };
-        for e in self.take_where(|e| e.device == key) {
+        for mut e in self.take_where(|e| e.device == key) {
             if e.announced {
-                let position_s = e.mirror.cursor_frames() as f64 / e.rate as f64;
-                self.emit(EngineEvent::VoiceFinished { voice: e.id, path: e.path, position_s, ended: false });
+                e.faded_at = Some(e.faded_at.unwrap_or_else(|| e.position_s())); // never `ended`
+                self.emit(e.finished_event());
             } else {
                 self.emit(EngineEvent::PlayFailed { path: e.path, reason: reason.into() });
             }
@@ -1204,9 +1350,7 @@ impl Worker {
                 d.send(AudioCmd::Remove(e.id));
             }
             if e.announced {
-                let position_s = e.mirror.cursor_frames() as f64 / e.rate as f64;
-                let ended = e.ended();
-                self.emit(EngineEvent::VoiceFinished { voice: e.id, path: e.path, position_s, ended });
+                self.emit(e.finished_event());
             } else {
                 self.emit(EngineEvent::PlayFailed { path: e.path, reason: STOPPED_BEFORE_START.into() });
             }

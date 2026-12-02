@@ -300,6 +300,7 @@ fn req(path: &str) -> PlayRequest {
         filter_type: FilterType::None,
         filter_hz: 20000.0,
         start_seconds: 0.0,
+        ..Default::default()
     }
 }
 

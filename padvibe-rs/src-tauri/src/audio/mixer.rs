@@ -79,6 +79,12 @@ pub struct VoiceParams {
     pub out_channels: Option<Vec<u32>>,
     pub filter_type: FilterType,
     pub filter_freq: f32,
+    /// Equal-power fade-in length; the fixed 10 ms linear anti-click fade applies either way
+    /// (per sample the lower of the two gains, so they never multiply).
+    pub fade_in_frames: usize,
+    /// Equal-power fade-out ending at the source's end (`total_frames`, the trim end); only while
+    /// not looping. 0: none.
+    pub fade_out_frames: usize,
 }
 
 /// What the audio thread publishes about one voice, so other threads never touch voice memory.
@@ -115,6 +121,12 @@ pub struct MixVoice {
     filters: Vec<Filter>,
     pub fade_pos: usize,
     pub fade_total: usize,
+    fade_in: usize,
+    auto_out: usize,
+    /// Commanded fade-out: gain `out_from * sqrt(out_left / out_len)`; `out_len == 0`: none.
+    out_from: f32,
+    out_left: usize,
+    out_len: usize,
     pub finished: bool,
     pub id: u64,
     scratch: Vec<f32>,
@@ -146,6 +158,11 @@ impl MixVoice {
             filters: vec![filter; ch],
             fade_pos: 0,
             fade_total: (0.010 * sample_rate as f64) as usize,
+            fade_in: params.fade_in_frames,
+            auto_out: params.fade_out_frames,
+            out_from: 1.0,
+            out_left: 0,
+            out_len: 0,
             finished: false,
             id,
             scratch: vec![0.0; SCRATCH_FRAMES * ch],
@@ -163,12 +180,65 @@ impl MixVoice {
         self.mirror.finished.store(self.finished, Release);
     }
 
-    /// Moves the cursor (the source clamps it) and clears `finished`. Audio-thread safe.
+    /// Moves the cursor (the source clamps it) and clears `finished`, unless a commanded fade-out
+    /// has completed (that voice stays over). Audio-thread safe.
     pub fn seek(&mut self, frame: usize) {
         self.source.seek(frame);
-        self.finished = false;
+        self.finished = self.faded_out();
         self.publish();
         self.mirror.seeks.fetch_add(1, Release);
+    }
+
+    fn faded_out(&self) -> bool {
+        self.out_len > 0 && self.out_left == 0
+    }
+
+    /// Ramps the voice to silence over `frames` (equal-power) from its current fade level, then
+    /// sets `finished`. While already fading, only a shorter remaining time is taken (a fade is
+    /// never lengthened). Audio-thread safe.
+    pub fn fade_out(&mut self, frames: usize) {
+        let frames = frames.max(1);
+        if self.out_len > 0 && self.out_left <= frames {
+            return;
+        }
+        self.out_from = self.out_gain();
+        (self.out_len, self.out_left) = (frames, frames);
+    }
+
+    #[inline]
+    fn out_gain(&self) -> f32 {
+        if self.out_len == 0 {
+            1.0
+        } else {
+            self.out_from * (self.out_left as f32 / self.out_len as f32).sqrt()
+        }
+    }
+
+    /// Envelope for the next frame at absolute source frame `pos` (advances the fade counters).
+    #[inline]
+    fn envelope(&mut self, pos: usize, end: usize) -> f32 {
+        let mut g = 1.0;
+        if self.fade_pos < self.fade_total.max(self.fade_in) {
+            let p = self.fade_pos as f32;
+            if self.fade_pos < self.fade_total {
+                g = p / self.fade_total as f32;
+            }
+            if self.fade_pos < self.fade_in {
+                g = g.min((p / self.fade_in as f32).sqrt());
+            }
+            self.fade_pos += 1;
+        }
+        if self.auto_out > 0 && !self.looping {
+            let left = end.saturating_sub(pos);
+            if left < self.auto_out {
+                g *= (left as f32 / self.auto_out as f32).sqrt();
+            }
+        }
+        if self.out_len > 0 {
+            g *= self.out_gain();
+            self.out_left = self.out_left.saturating_sub(1);
+        }
+        g
     }
 
     /// Retunes the filters in place; their state carries over, so a cutoff change does not click.
@@ -214,16 +284,18 @@ impl MixVoice {
         let mut done = 0;
         while done < frames {
             let n = SCRATCH_FRAMES.min(frames - done);
+            // Non-looping reads are contiguous from here (the automatic fade-out needs positions).
+            let base = self.source.cursor_frames();
             let got = self.fill(n);
+            let end = self.source.total_frames();
             for f in 0..got {
-                let fade = if self.fade_pos < self.fade_total {
-                    let g = self.fade_pos as f32 / self.fade_total as f32;
-                    self.fade_pos += 1;
-                    g
-                } else {
-                    1.0
-                };
-                let gain = self.volume.next() * fade; // the one place voice gain is applied
+                if self.faded_out() {
+                    // The commanded fade reached silence: the rest of the block stays silent.
+                    self.finished = true;
+                    return;
+                }
+                let env = self.envelope(base + f, end);
+                let gain = self.volume.next() * env; // the one place voice gain is applied
                 let frame = &mut self.scratch[f * ch..(f + 1) * ch];
                 for (x, flt) in frame.iter_mut().zip(self.filters.iter_mut()) {
                     let s = if filtered { flt.process(*x) } else { *x };
@@ -231,6 +303,10 @@ impl MixVoice {
                 }
                 let o = (done + f) * out_ch;
                 route_into(frame, &mut out[o..o + out_ch], self.out_channels.as_deref());
+            }
+            if self.faded_out() {
+                self.finished = true;
+                return;
             }
             if got < n {
                 // Finished, or an underrun: the rest of the block is silence from this voice

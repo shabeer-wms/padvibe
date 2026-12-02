@@ -136,6 +136,13 @@ impl AudioCache {
         Ok(Loaded::Cached(decoded))
     }
 
+    /// The cached decode of `path` (at the file's rate) if it is still current; never decodes.
+    pub fn peek(&self, path: &Path) -> Option<Arc<Decoded>> {
+        let meta = std::fs::metadata(path).ok()?;
+        let e = self.entries.get(path)?;
+        (e.mtime == meta.modified().ok()? && e.size == meta.len()).then(|| Arc::clone(&e.decoded))
+    }
+
     /// Least recently used out until within budget; the newest entry always stays.
     fn trim(&mut self) {
         while self.total > self.budget_bytes && self.entries.len() > 1 {

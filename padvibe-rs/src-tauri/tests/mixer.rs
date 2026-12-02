@@ -1,4 +1,5 @@
 use padvibe_lib::audio::biquad::Filter;
+use padvibe_lib::audio::source::{CachedSource, Region};
 use padvibe_lib::audio::mixer::{mix_block, mix_block_smoothed, route_into, BlockLevels, MixVoice, Smoothed, Source, VoiceParams, SCRATCH_FRAMES};
 use padvibe_lib::model::FilterType;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -79,7 +80,7 @@ impl Source for VecSource {
 }
 
 fn params(volume: f32, looping: bool, out_channels: Option<Vec<u32>>) -> VoiceParams {
-    VoiceParams { volume, looping, out_channels, filter_type: FilterType::None, filter_freq: 20000.0 }
+    VoiceParams { volume, looping, out_channels, filter_type: FilterType::None, filter_freq: 20000.0, fade_in_frames: 0, fade_out_frames: 0 }
 }
 
 fn voice(data: Vec<f32>, ch: usize, p: VoiceParams) -> MixVoice {
@@ -353,6 +354,8 @@ fn mixer_never_mutates_decoded_samples() {
         out_channels: Some(vec![1, 0]),
         filter_type: FilterType::LowPass,
         filter_freq: 2000.0,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
     };
     // Fade-in is active (fresh voice), gain, filter and routing are all applied.
     let mut v = [MixVoice::new(1, Box::new(VecSource::shared(data.clone(), 2)), p, 48000)];
@@ -381,11 +384,17 @@ fn mix_block_does_not_allocate() {
                 out_channels: None,
                 filter_type: FilterType::HighPass,
                 filter_freq: 300.0,
+                fade_in_frames: 2000,
+                fade_out_frames: 0,
             },
             48000,
         ),
         voice(vec![], 1, params(1.0, true, None)), // empty loop ends inside the call
+        // A trimmed region with an automatic fade-out before its end, and a commanded fade-out.
+        MixVoice::new(5, Box::new(Region::new(Box::new(VecSource::new(vec![0.4; 3000], 1)), 100, Some(1500))), VoiceParams { fade_out_frames: 600, ..params(1.0, false, None) }, 48000),
+        voice(vec![0.3; 5000], 1, params(1.0, false, None)),
     ];
+    v[5].fade_out(1200);
     let mut out = vec![0.0f32; 700 * 4];
     ALLOCS.with(|n| n.set(0));
     ARMED.with(|a| a.set(true));
@@ -395,6 +404,8 @@ fn mix_block_does_not_allocate() {
     ARMED.with(|a| a.set(false));
     assert_eq!(ALLOCS.with(|n| n.get()), 0);
     assert!(v[3].finished);
+    assert!(v[4].finished, "the trimmed region ended at 1500");
+    assert!(v[5].finished, "the commanded fade-out finished the voice");
 }
 
 /// Like a stream whose decoder has only produced `avail` frames so far.
@@ -495,6 +506,8 @@ fn mixer_never_mutates_decoded_samples_with_cached_source() {
         out_channels: Some(vec![1, 0, 2]),
         filter_type: FilterType::HighPass,
         filter_freq: 500.0,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
     };
     let mut v = [MixVoice::new(1, Box::new(CachedSource::new(decoded.clone(), 48000)), p, 48000)];
     let mut out = vec![0.0; 1700 * 3];
@@ -519,6 +532,8 @@ fn set_filter_retunes_without_resetting_state_and_ignores_non_finite_cutoff() {
             out_channels: None,
             filter_type: kind,
             filter_freq: hz,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
         }, 48000);
         v.fade_pos = v.fade_total;
         v
@@ -699,4 +714,158 @@ fn smoother_does_not_allocate() {
     }
     ARMED.with(|a| a.set(false));
     assert_eq!(ALLOCS.with(|n| n.get()), 0);
+}
+
+// ---- fades and trim (pad features) ----
+
+const DC: f32 = 0.01;
+
+/// Per-frame voice gain recovered from a DC source of level `DC` (undoes the bus `tanh`).
+fn mixed_gains(v: &mut [MixVoice], frames: usize, block: usize) -> Vec<f32> {
+    let mut g = Vec::new();
+    let mut left = frames;
+    while left > 0 {
+        let n = block.min(left);
+        let mut out = vec![0.0; n * 2];
+        mix_block(v, 1.0, &mut out, 2);
+        g.extend(out.chunks(2).map(|f| f[0].atanh() / DC));
+        left -= n;
+    }
+    g
+}
+
+fn dc_at(rate: u32, frames: usize, p: VoiceParams) -> MixVoice {
+    MixVoice::new(1, Box::new(VecSource::new(vec![DC; frames], 1)), p, rate)
+}
+
+fn near(a: f32, b: f32, what: &str) {
+    assert!((a - b).abs() < 2e-3, "{what}: {a} != {b}");
+}
+
+#[test]
+fn fade_in_is_equal_power_and_continuous_across_blocks() {
+    // 1 kHz: anti-click is 10 frames, the fade-in 100. 7-frame blocks cross block boundaries.
+    let mut v = [dc_at(1000, 300, VoiceParams { fade_in_frames: 100, ..params(1.0, false, None) })];
+    let g = mixed_gains(&mut v, 200, 7);
+    assert_eq!(g[0], 0.0);
+    for k in 1..200 {
+        let want = (k as f32 / 10.0).min(1.0).min((k as f32 / 100.0).min(1.0).sqrt());
+        near(g[k], want, &format!("frame {k}"));
+        assert!(g[k] >= g[k - 1] - 1e-6, "monotonic at {k}");
+    }
+    near(g[100], 1.0, "end of fade-in");
+}
+
+#[test]
+fn short_fade_in_leaves_the_10ms_linear_anti_click() {
+    let mut v = [dc_at(1000, 100, VoiceParams { fade_in_frames: 5, ..params(1.0, false, None) })];
+    let g = mixed_gains(&mut v, 30, 7);
+    for k in 0..30 {
+        near(g[k], (k as f32 / 10.0).min(1.0), &format!("frame {k}"));
+    }
+}
+
+#[test]
+fn automatic_fade_out_before_region_end_and_none_when_looping() {
+    let region = || Box::new(Region::new(Box::new(VecSource::new(vec![DC; 300], 1)), 50, Some(250)));
+    let p = VoiceParams { fade_out_frames: 40, ..params(1.0, false, None) };
+    let mut v = [MixVoice::new(1, region(), p.clone(), 1000)];
+    v[0].fade_pos = v[0].fade_total;
+    let g = mixed_gains(&mut v, 260, 7);
+    // Region [50, 250): 200 frames; the fade starts 40 frames before the end.
+    for k in 0..200 {
+        let want = if k < 160 { 1.0 } else { ((200 - k) as f32 / 40.0).sqrt() };
+        near(g[k], want, &format!("frame {k}"));
+        if k > 0 {
+            assert!(g[k] <= g[k - 1] + 1e-6, "monotonic at {k}");
+        }
+    }
+    assert!(g[200..].iter().all(|x| *x == 0.0), "silent after the region end");
+    assert!(v[0].finished);
+    assert_eq!(v[0].mirror().cursor_frames(), 250);
+
+    let mut l = [MixVoice::new(1, region(), VoiceParams { looping: true, ..p }, 1000)];
+    l[0].fade_pos = l[0].fade_total;
+    let g = mixed_gains(&mut l, 500, 7);
+    assert!(g.iter().all(|x| (x - 1.0).abs() < 1e-3), "a looping voice is never faded out");
+    assert!(!l[0].finished);
+}
+
+#[test]
+fn commanded_fade_out_ramps_to_zero_then_finishes() {
+    let mut v = [dc_at(1000, 1000, params(1.0, false, None))];
+    v[0].fade_pos = v[0].fade_total;
+    mixed_gains(&mut v, 10, 7);
+    v[0].fade_out(40);
+    let g = mixed_gains(&mut v, 60, 7);
+    for k in 0..40 {
+        near(g[k], ((40 - k) as f32 / 40.0).sqrt(), &format!("frame {k}"));
+        if k > 0 {
+            assert!(g[k] <= g[k - 1] + 1e-6);
+        }
+    }
+    assert!(g[40..].iter().all(|x| *x == 0.0));
+    assert!(v[0].finished);
+    // A seek does not revive a voice that faded out.
+    v[0].seek(0);
+    assert!(v[0].finished);
+}
+
+#[test]
+fn repeated_fade_out_never_lengthens_and_shortening_is_continuous() {
+    let fresh = || {
+        let mut v = [dc_at(1000, 1000, params(1.0, false, None))];
+        v[0].fade_pos = v[0].fade_total;
+        v
+    };
+    // Longer second fade: ignored, the voice finishes on the first schedule (40 frames).
+    let mut v = fresh();
+    v[0].fade_out(40);
+    mixed_gains(&mut v, 10, 7);
+    v[0].fade_out(1000);
+    let g = mixed_gains(&mut v, 40, 7);
+    assert!(g[30..].iter().all(|x| *x == 0.0), "{:?}", &g[28..32]);
+    assert!(v[0].finished);
+    // Shorter second fade: continues from the current gain and ends sooner.
+    let mut v = fresh();
+    v[0].fade_out(40);
+    let before = mixed_gains(&mut v, 10, 7);
+    v[0].fade_out(10);
+    let g = mixed_gains(&mut v, 20, 7);
+    let g0 = (30.0f32 / 40.0).sqrt();
+    assert!(before[9] >= g[0] && (before[9] - g[0]).abs() < 0.03, "no jump: {} -> {}", before[9], g[0]);
+    for k in 0..10 {
+        near(g[k], g0 * ((10 - k) as f32 / 10.0).sqrt(), &format!("frame {k}"));
+    }
+    assert!(g[10..].iter().all(|x| *x == 0.0));
+}
+
+#[test]
+fn equal_power_crossfade_keeps_constant_power() {
+    let n = 1000;
+    let mut a = [dc_at(1000, 5000, params(1.0, false, None))];
+    a[0].fade_pos = a[0].fade_total;
+    a[0].fade_out(n);
+    let mut b = [dc_at(1000, 5000, VoiceParams { fade_in_frames: n, ..params(1.0, false, None) })];
+    let (ga, gb) = (mixed_gains(&mut a, n, 64), mixed_gains(&mut b, n, 64));
+    for k in 1..n {
+        let power = ga[k] * ga[k] + gb[k] * gb[k];
+        let db = 10.0 * power.log10();
+        assert!(db.abs() <= 0.5, "frame {k}: {db} dB ({} {})", ga[k], gb[k]);
+    }
+}
+
+#[test]
+fn region_loops_inside_trim_and_reports_absolute_cursor() {
+    let data: Vec<f32> = (0..100).map(|i| i as f32 / 1000.0).collect();
+    let src = CachedSource::new(Arc::new(padvibe_lib::audio::decode::Decoded { samples: data.into(), channels: 1, sample_rate: 1000, frames: 100 }), 1000);
+    let mut v = [MixVoice::new(1, Box::new(Region::new(Box::new(src), 10, Some(20))), params(1.0, true, None), 1000)];
+    v[0].fade_pos = v[0].fade_total;
+    assert_eq!(v[0].mirror().cursor_frames(), 10);
+    let mut out = [0.0; 25 * 2];
+    mix_block(&mut v, 1.0, &mut out, 2);
+    let got: Vec<f32> = out.chunks(2).map(|f| (f[0].atanh() * 1000.0).round()).collect();
+    let want: Vec<f32> = (0..25).map(|k| (10 + k % 10) as f32).collect();
+    assert_eq!(got, want);
+    assert_eq!(v[0].mirror().cursor_frames(), 15);
 }
