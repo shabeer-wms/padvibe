@@ -62,6 +62,19 @@ export interface SettingsView {
   globalHotkeys: boolean;
   /** 'default' or a name from audioHosts. */
   audioHost: string;
+  /** null: auto (each device's default). `engine.sampleRate` is the actual rate. */
+  sampleRate: number | null;
+  /** The main output's 0-based channel pair; null: the first channels. */
+  mainChannels: [number, number] | null;
+  /** No device: no booth. */
+  booth: OutputView;
+  /** One per possible deck (4); no device: the main output. */
+  deckOutputs: OutputView[];
+}
+
+export interface OutputView {
+  device: string | null;
+  channels: [number, number] | null;
 }
 
 export interface AudioDeviceView {

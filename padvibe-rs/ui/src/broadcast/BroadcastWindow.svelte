@@ -7,19 +7,19 @@
   import { onDestroy } from 'svelte';
   import '../components/dialogs/dialog.css';
   import {
-    listInputDevices, setInput, setProgramVolume, setSetting, streamGoLive, streamSetTitle, streamStop,
+    setProgramVolume, setSetting, streamGoLive, streamSetTitle, streamStop,
   } from '../lib/api';
   import { act } from '../lib/act';
   import { formatClock, formatElapsed } from '../lib/format';
-  import { broadcast, pushNotice } from '../lib/stores';
-  import type { InputDeviceView, StreamState } from '../lib/types';
+  import { broadcast } from '../lib/stores';
+  import type { StreamState } from '../lib/types';
   import ChannelStrip from '../components/ChannelStrip.svelte';
   import DialogHost from '../components/dialogs/DialogHost.svelte';
   import Toasts from '../components/Toasts.svelte';
   import DbMeter from './DbMeter.svelte';
   import EventLog from './EventLog.svelte';
   import { createHistory } from './history';
-  import InputStrip from './InputStrip.svelte';
+  import LiveInputs from './LiveInputs.svelte';
   import ProfileEditor from './ProfileEditor.svelte';
   import StreamGraphs from './StreamGraphs.svelte';
 
@@ -64,23 +64,6 @@
     return { samples: hist.samples.slice(), markers: hist.markers.slice(), now: hist.samples.at(-1)?.t ?? Date.now() };
   });
   const dash = (v: number | null | undefined, f: (n: number) => string = String) => (v == null ? '—' : f(v));
-
-  let devices = $state<InputDeviceView[]>([]);
-  const refreshDevices = () =>
-    listInputDevices()
-      .then((d) => (devices = d))
-      .catch((e) => pushNotice(`Could not list input devices: ${e?.message ?? e}`));
-  $effect(() => {
-    void refreshDevices();
-  });
-  function addInput() {
-    const d = devices[0];
-    if (!d) return pushNotice('No input device found');
-    act(setInput({
-      id: null, deviceName: d.name, channels: d.channels > 1 ? [0, 1] : [0, null], name: `Input ${(b?.inputs.length ?? 0) + 1}`,
-      mute: false, toProgram: true, monitor: false, talkover: false,
-    }));
-  }
 
   let titleDraft = $state('');
   function setTitle(e: SubmitEvent) {
@@ -206,19 +189,7 @@
       </div>
 
       <section class="inputs wide" aria-label="Live inputs">
-        <div class="cap">
-          LIVE INPUTS
-          <span class="grow"></span>
-          <button class="d-btn small" onclick={refreshDevices}>Refresh devices</button>
-          <button class="d-btn small" onclick={addInput}>+ Input</button>
-        </div>
-        <div class="strips">
-          {#each b?.inputs ?? [] as input (input.id)}
-            <InputStrip {input} {devices} />
-          {:else}
-            <div class="d-note">No live inputs. Add a microphone, a Dante channel or a mixer feed.</div>
-          {/each}
-        </div>
+        <LiveInputs />
       </section>
 
       <div class="panel wide"><EventLog entries={b?.log ?? []} /></div>
@@ -507,12 +478,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .strips {
-    display: flex;
-    gap: 10px;
-    overflow-x: auto;
-    padding-bottom: 4px;
   }
   .drawer {
     position: absolute;

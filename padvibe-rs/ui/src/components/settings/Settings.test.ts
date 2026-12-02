@@ -32,6 +32,8 @@ const snap = (over: Partial<StateSnapshot> = {}): StateSnapshot => ({
   settings: {
     selectedAudioDeviceName: 'Scarlett', remoteEndpointUrl: '', webhookIntervalMs: 1000, gridColumns: 5,
     themeMode: 'dark', midiDeviceName: null, bufferFrames: 256, padRemaining: true, globalHotkeys: false, audioHost: 'default',
+    sampleRate: null, mainChannels: null, booth: { device: null, channels: null },
+    deckOutputs: Array.from({ length: 4 }, () => ({ device: null, channels: null })),
   },
   audioHosts: ['WASAPI'],
   audioDevices: [
@@ -69,7 +71,7 @@ describe('settings dialog', () => {
   it('settings_rail_has_5_sections_and_integrations_shows_ip_and_copy', async () => {
     open('general');
     const rail = [...document.querySelectorAll('nav[aria-label="Settings sections"] button')];
-    expect(rail.map((b) => b.textContent?.trim())).toEqual(['General', 'Audio', 'MIDI', 'Integrations', 'Diagnostics']);
+    expect(rail.map((b) => b.textContent?.trim())).toEqual(['General', 'Sound Hardware', 'MIDI', 'Integrations', 'Diagnostics']);
     expect(rail[0].getAttribute('aria-current')).toBe('page');
     (rail[3] as HTMLElement).click();
     flushSync();
@@ -172,22 +174,77 @@ describe('settings dialog', () => {
     expect(tauri.lastArgs('set_setting')).toEqual({ key: 'gridColumns', value: '8' });
   });
 
-  it('audio_lists_devices_selects_refreshes_and_sets_buffer_size', () => {
+  const pick = (label: string, value: string) => {
+    const el = $<HTMLSelectElement>(`select[aria-label="${label}"]`);
+    el.value = value;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+  };
+  const options = (label: string) => [...$<HTMLSelectElement>(`select[aria-label="${label}"]`).options].map((o) => o.textContent?.trim());
+  const sent = (tauri: ReturnType<typeof open>['tauri']) =>
+    tauri.calls.filter((c) => c.cmd === 'set_setting').map((c) => [(c.args as { key: string }).key, (c.args as { value: string }).value]);
+
+  it('sound_hardware_selects_main_queries_and_sets_buffer_and_sample_rate', () => {
     const { tauri } = open('audio');
-    expect(document.querySelectorAll('.d-opt')).toHaveLength(2);
-    expect($('.d-opt[aria-pressed="true"]').textContent).toContain('Scarlett');
-    [...document.querySelectorAll<HTMLElement>('.d-opt')].find((e) => e.querySelector('.name')!.textContent === 'Multi 8')!.click();
+    expect($<HTMLSelectElement>('select[aria-label="Main device"]').value).toBe('Scarlett');
+    pick('Main device', 'Multi 8');
     expect(tauri.lastArgs('select_audio_device')).toEqual({ name: 'Multi 8' });
-    byText('button', 'Refresh').click();
+    pick('Main device', '');
+    expect(tauri.lastArgs('select_audio_device')).toEqual({ name: null });
+    byText('button', 'Query devices').click();
     expect(tauri.calls.some((c) => c.cmd === 'refresh_audio_devices')).toBe(true);
-    const sizes = [...document.querySelectorAll('[aria-label="Buffer size"] button')].map((b) => b.textContent?.trim());
-    expect(sizes).toEqual(['64', '128', '256', '512', '1024']);
     expect($('[aria-label="Buffer size"] [aria-pressed="true"]').textContent?.trim()).toBe('256');
     byText('[aria-label="Buffer size"] button', '128').click();
     expect(tauri.lastArgs('set_setting')).toEqual({ key: 'bufferFrames', value: '128' });
+    expect($('[aria-label="Sample rate"] [aria-pressed="true"]').textContent?.trim()).toBe('Auto');
+    expect(document.body.textContent).toContain('Running at 48 kHz');
+    byText('[aria-label="Sample rate"] button', '96 kHz').click();
+    expect(tauri.lastArgs('set_setting')).toEqual({ key: 'sampleRate', value: '96000' });
   });
 
-  it('audio_driver_picker_only_with_several_hosts', () => {
+  it('sound_hardware_output_rows_follow_the_deck_count_and_send_device_and_channels', async () => {
+    const { tauri } = open('audio', { decks: { count: 2 } as StateSnapshot['decks'] });
+    const rows = [...document.querySelectorAll('[data-output]')].map((r) => r.getAttribute('data-output'));
+    expect(rows).toEqual(['Main', 'Headphones', 'Booth', 'Deck 1', 'Deck 2']);
+    expect(options('Headphones device')[0]).toBe('None');
+    expect(options('Deck 1 device')[0]).toBe('Main');
+    expect($<HTMLSelectElement>('select[aria-label="Booth channels"]').disabled).toBe(true);
+    pick('Booth device', 'Multi 8');
+    await vi.waitFor(() => expect(sent(tauri)).toEqual([['boothChannels', ''], ['boothDevice', 'Multi 8']]));
+    pick('Deck 2 device', 'Multi 8');
+    await vi.waitFor(() => expect(sent(tauri).slice(2)).toEqual([['deck2Channels', ''], ['deck2Device', 'Multi 8']]));
+    // The main pair, from the selected device's channels (none to choose on a stereo device).
+    expect(options('Main channels')).toEqual(['1–2']);
+  });
+
+  it('sound_hardware_channel_pairs_come_from_the_device', () => {
+    const { tauri } = open('audio', {
+      decks: { count: 1 } as StateSnapshot['decks'],
+      settings: { ...snap().settings, selectedAudioDeviceName: 'Multi 8', booth: { device: 'Multi 8', channels: [2, 3] } },
+      audioDevices: [{ id: 1, name: 'Multi 8', channels: 8, isDefault: true, isSelected: true }],
+    });
+    expect(options('Booth channels')).toEqual(['1–2', '3–4', '5–6', '7–8']);
+    expect($<HTMLSelectElement>('select[aria-label="Booth channels"]').value).toBe('2,3');
+    pick('Booth channels', '4,5');
+    expect(tauri.lastArgs('set_setting')).toEqual({ key: 'boothChannels', value: '4,5' });
+    pick('Main channels', '6,7');
+    expect(tauri.lastArgs('set_setting')).toEqual({ key: 'mainChannels', value: '6,7' });
+    expect(document.body.textContent).not.toContain('same pair as Main');
+  });
+
+  it('sound_hardware_input_tab_lists_the_live_inputs', async () => {
+    const { tauri } = open('audio', {}, { list_input_devices: () => [{ name: 'Mic', channels: 1 }] });
+    byText('[role="tab"]', 'Input').click();
+    flushSync();
+    expect(document.body.textContent).toContain('No live inputs');
+    expect(document.querySelector('[data-output]')).toBeNull();
+    await vi.waitFor(() => expect(tauri.calls.some((c) => c.cmd === 'list_input_devices')).toBe(true));
+    await new Promise((r) => setTimeout(r));
+    byText('button', '+ Input').click();
+    expect(tauri.lastArgs('set_input')).toMatchObject({ input: { deviceName: 'Mic', channels: [0, null] } });
+  });
+
+  it('sound_hardware_driver_picker_only_with_several_hosts', () => {
     open('audio');
     expect(document.querySelector('[aria-label="Driver"]')).toBeNull();
     document.body.innerHTML = '';

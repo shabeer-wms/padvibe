@@ -78,12 +78,15 @@ const snap: StateSnapshot = {
     selectedAudioDeviceName: 'Scarlett 2i2', remoteEndpointUrl: '', webhookIntervalMs: 1000, gridColumns: 5,
     themeMode: urlTheme === 'light' || urlTheme === 'system' ? urlTheme : 'dark', midiDeviceName: 'RODECaster Pro', bufferFrames: 256,
     padRemaining: true, globalHotkeys: false, audioHost: 'default',
+    sampleRate: null, mainChannels: null, booth: { device: null, channels: null },
+    deckOutputs: Array.from({ length: 4 }, () => ({ device: null, channels: null })),
   },
   audioHosts: ['WASAPI', 'ASIO'],
   audioDevices: [
     { id: 0, name: 'Scarlett 2i2', channels: 2, isDefault: true, isSelected: true },
     { id: 1, name: 'Scarlett 18i20', channels: 8, isDefault: false, isSelected: false },
     { id: 2, name: 'MacBook Pro Speakers', channels: 2, isDefault: false, isSelected: false },
+    { id: 3, name: 'ASIO: Dante Virtual Soundcard (x64)', channels: 64, isDefault: false, isSelected: false },
   ],
   midiDevices: [{ name: 'RODECaster Pro', connected: true }, { name: 'Launchpad Mini', connected: false }],
   engine: { status: 'ready', message: null, sampleRate: 48000, deviceName: 'Scarlett 2i2' },
@@ -221,6 +224,34 @@ function startLearn(t: { target: 'pad' | 'fader'; id: number }) {
 }
 
 const SETTING_KEYS = ['themeMode', 'gridColumns', 'remoteEndpointUrl', 'bufferFrames', 'padRemaining', 'globalHotkeys', 'audioHost'];
+const pair = (value: string): [number, number] | null => {
+  if (value === '') return null;
+  const [a, b] = value.split(',').map(Number);
+  if (!Number.isInteger(a) || !Number.isInteger(b) || a < 0 || b < 0) throw new Error('Invalid value');
+  return [a, b];
+};
+
+/** The Sound Hardware keys (and the headphones, `cue*`); false for others. */
+function setOutput(key: string, value: string): boolean {
+  const s = snap.settings;
+  if (key === 'sampleRate') {
+    if (!['auto', '44100', '48000', '96000'].includes(value)) throw new Error('Invalid value');
+    s.sampleRate = value === 'auto' ? null : Number(value);
+    return true;
+  }
+  if (key === 'mainChannels') s.mainChannels = pair(value);
+  else if (key === 'cueDevice') air0.cueDevice = value || null;
+  else if (key === 'cueChannels') air0.cueChannels = pair(value);
+  else {
+    const m = /^(booth|deck([1-4]))(Device|Channels)$/.exec(key);
+    if (!m) return false;
+    const out = m[2] ? s.deckOutputs[Number(m[2]) - 1] : s.booth;
+    if (m[3] === 'Device') out.device = value || null;
+    else out.channels = pair(value);
+  }
+  return true;
+}
+
 function setSetting(key: string, value: string) {
   if (!SETTING_KEYS.includes(key)) throw new Error(`Unknown setting: ${key}`);
   const s = snap.settings as unknown as Record<string, unknown>;
@@ -349,18 +380,21 @@ const handlers: Record<string, (a: any) => unknown> = {
   },
   set_fader_midi: ({ id, cc }) => { snap.faders.find((f) => f.id === id)!.midiCc = cc; },
   set_setting: ({ key, value }) => {
-    if (air.setting(key, value)) return;
+    if (air.setting(key, value) || setOutput(key, value)) return;
     setSetting(key, value);
     if (key === 'bufferFrames') restartEngine();
     if (key === 'audioHost') {
       snap.audioDevices.forEach((d) => (d.isSelected = d.isDefault));
       snap.settings.selectedAudioDeviceName = null;
+      for (const k of ['mainChannels', 'cueDevice', 'cueChannels', 'boothDevice', 'boothChannels']) setOutput(k, '');
+      snap.settings.deckOutputs.forEach((o) => Object.assign(o, { device: null, channels: null }));
       restartEngine();
     }
   },
   select_audio_device: ({ name }) => {
     snap.audioDevices.forEach((d) => (d.isSelected = d.name === name));
     snap.settings.selectedAudioDeviceName = name;
+    snap.settings.mainChannels = null;
     restartEngine();
   },
   refresh_audio_devices: () => undefined,

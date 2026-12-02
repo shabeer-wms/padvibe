@@ -13,7 +13,7 @@
 
   const SECTIONS: { id: SettingsSection; label: string; icon: string }[] = [
     { id: 'general', label: 'General', icon: 'M4 7h9M17 7h3M4 17h3M11 17h9' },
-    { id: 'audio', label: 'Audio', icon: 'M4 9v6h4l5 4V5L8 9H4zM17 8.5a5 5 0 0 1 0 7' },
+    { id: 'audio', label: 'Sound Hardware', icon: 'M4 9v6h4l5 4V5L8 9H4zM17 8.5a5 5 0 0 1 0 7' },
     { id: 'midi', label: 'MIDI', icon: 'M3 8a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3zM7 15v-3M11 15v-5M15 15v-4' },
     { id: 'integrations', label: 'Integrations', icon: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1' },
     { id: 'diagnostics', label: 'Diagnostics', icon: 'M3 12h4l3-8 4 16 3-8h4' },
