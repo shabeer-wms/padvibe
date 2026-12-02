@@ -28,7 +28,7 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/asiosdk.zip" https://www.steinberg.net/asiosdk
           mkdir "$RUNNER_TEMP/asio_unzip"
           7z x -y "-o$RUNNER_TEMP/asio_unzip" "$RUNNER_TEMP/asiosdk.zip" > /dev/null
-          sdk=$(find "$RUNNER_TEMP/asio_unzip" -maxdepth 2 -type d -name common | head -1 | xargs dirname)
+          sdk="$RUNNER_TEMP/asio_unzip/ASIOSDK"
           test -d "$sdk/host" || { echo "ASIO SDK layout not found"; ls -R "$RUNNER_TEMP/asio_unzip" | head -30; exit 1; }
           echo "CPAL_ASIO_DIR=$(cygpath -w "$sdk")" >> "$GITHUB_ENV"
       - name: Install UI dependencies
