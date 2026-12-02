@@ -31,7 +31,7 @@ fn main() -> ExitCode {
             phase = (phase + 440.0 / rate as f32).fract();
         }
     });
-    match factory.open(&name, 256, None, render) {
+    match factory.open(&name, 256, None, None, render) {
         Ok(sink) => {
             rate.store(sink.sample_rate(), Relaxed);
             channels.store(sink.channels() as u32, Relaxed);

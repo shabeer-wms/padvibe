@@ -524,6 +524,7 @@ impl Controller {
                 self.dirty = true;
             }
             EngineEvent::InputStatus { .. } => {} // the status comes with the snapshot's input meters
+            EngineEvent::Notice(message) => self.emitter.notice(&message),
         }
         self.dirty = true;
     }

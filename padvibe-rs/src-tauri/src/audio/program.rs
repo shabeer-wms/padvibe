@@ -156,7 +156,7 @@ impl InputBus {
 
     /// Reads `n` frames; adds them to `inp` (Program) and `out` (monitor) as flagged. True when it
     /// is a talkover input above the threshold.
-    fn process(&mut self, scratch: &mut [f32], n: usize, inp: &mut [f32], out: &mut [f32], out_ch: usize) -> bool {
+    fn process(&mut self, scratch: &mut [f32], n: usize, inp: &mut [f32], out: &mut [f32], out_ch: usize, pair: Option<[u32; 2]>) -> bool {
         self.reader.read(scratch, n);
         let c = &self.ctl;
         let (to_program, monitor) = (c.to_program.load(Relaxed), c.monitor.load(Relaxed) && out_ch > 0);
@@ -174,7 +174,7 @@ impl InputBus {
                 inp[2 * f + 1] += frame[1];
             }
             if monitor {
-                route_into(&frame, &mut out[f * out_ch..(f + 1) * out_ch], None);
+                route_into(&frame, &mut out[f * out_ch..(f + 1) * out_ch], pair.as_ref().map(|p| &p[..]));
             }
         }
         store(&c.level[0], pre[0]);
@@ -229,6 +229,8 @@ pub struct ProgramBus {
     inputs: Vec<InputBus>,
     inp: Vec<f32>,
     scratch: Vec<f32>,
+    /// The main output's channel pair, where monitored inputs go (None: the first channels).
+    pub monitor_pair: Option<[u32; 2]>,
 }
 
 impl ProgramBus {
@@ -245,6 +247,7 @@ impl ProgramBus {
             inputs: Vec::with_capacity(MAX_INPUTS),
             inp: vec![0.0; PROGRAM_BLOCK * 2],
             scratch: vec![0.0; PROGRAM_BLOCK * 2],
+            monitor_pair: None,
         };
         (bus, reader)
     }
@@ -296,7 +299,7 @@ impl ProgramBus {
         inp.fill(0.0);
         let mut talking = false;
         for i in self.inputs.iter_mut() {
-            talking |= i.process(&mut self.scratch, n, inp, out, out_ch);
+            talking |= i.process(&mut self.scratch, n, inp, out, out_ch, self.monitor_pair);
         }
         let floor = 10f32.powf(self.ctl.duck_db() / 20.0);
         self.gain.set_target(self.ctl.volume());

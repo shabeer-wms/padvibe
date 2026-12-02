@@ -16,7 +16,7 @@
 //! file starts at once from a stream instead and is cached in the background for its next play.
 //! Plays of different uncached files decode in parallel, so they may start in any order.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -30,8 +30,8 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use super::cache::{prepare, AudioCache, Loaded, Prepared, StreamInfo};
 use super::decode::{probe_info, DecodeError};
 use super::devices::number_devices;
-use super::drift::{drift_ring, DriftWriter, DRIFT_TARGET_S};
-use super::mixer::{finish_bus, mix_voices, BlockLevels, MixVoice, Smoothed, Source, VoiceMirror, VoiceParams};
+use super::drift::{drift_ring, DriftReader, DriftWriter, DRIFT_TARGET_S};
+use super::mixer::{finish_bus, mix_voices, route_into, BlockLevels, MixVoice, Smoothed, Source, VoiceMirror, VoiceParams};
 use super::program::{InputBus, InputConfig, InputCtl, ProgramBus, ProgramCtl, Remote, PROGRAM_BLOCK};
 use super::sink::{CaptureFn, DeviceInfo, InputStream, OutputSink, RenderFn, SinkError, SinkFactory};
 use super::source::{CachedSource, Region};
@@ -52,6 +52,8 @@ const DECODE_THREADS: usize = 2;
 const STREAM_FIRST_S: f64 = 5.0;
 /// A failed open is retried once after this pause ("hardware not running" is often transient).
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(200);
+/// A busy driver is asked this often again (the stream holding it may still be closing).
+const BUSY_RETRIES: usize = 10;
 /// Frames each cross-device ring (input or other output into Program) holds.
 const RING_FRAMES: usize = 32768;
 /// Marks a cue companion's voice id: a copy of a voice on the cue device. Companions emit no
@@ -131,6 +133,8 @@ pub enum EngineEvent {
     OutputRate(u32),
     /// A live input's device opened (`ok`) or is missing or lost ("No signal").
     InputStatus { id: u64, ok: bool },
+    /// A route failed for a reason the user must be told (a second ASIO driver).
+    Notice(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -175,6 +179,8 @@ impl std::error::Error for EngineStartError {}
 #[derive(Clone, Debug)]
 pub struct EngineSettings {
     pub buffer_frames: u32,
+    /// Asked of output devices; None (and devices without it): the device's default rate.
+    pub sample_rate: Option<u32>,
     /// Longest a device call (open, close, enumerate) may take, and longest a device with work may
     /// go without running its callback, before it is given up on (`Wedged`, voices stopped).
     pub open_deadline: Duration,
@@ -182,7 +188,7 @@ pub struct EngineSettings {
 
 impl Default for EngineSettings {
     fn default() -> Self {
-        EngineSettings { buffer_frames: 256, open_deadline: Duration::from_secs(5) }
+        EngineSettings { buffer_frames: 256, sample_rate: None, open_deadline: Duration::from_secs(5) }
     }
 }
 
@@ -198,6 +204,8 @@ enum Cmd {
     Filter(String, FilterType, f32),
     Unload(String),
     Select(Option<String>),
+    /// The main output's channel pair and the booth output.
+    Outputs(Option<[u32; 2]>, Option<CueRoute>),
     Refresh,
     ProgramSend(String, bool, f32),
     Cue(String, Option<CueRoute>),
@@ -228,6 +236,61 @@ enum AudioCmd {
     RemoveRemote(u64),
     AddInput(InputBus),
     RemoveInput(u64),
+    /// Moves a voice to other channels; the old list is handed back.
+    Route(u64, Option<Vec<u32>>),
+    /// Where the main bus puts monitored inputs.
+    MonitorPair(Option<[u32; 2]>),
+    /// Copies this (main) device's mix to the booth; the old tap is handed back.
+    BoothTap(Option<BoothTap>),
+    /// Plays the booth copy coming from the main device; the old feed is handed back.
+    BoothFeed(Option<BoothFeed>),
+}
+
+/// The booth copy of the main pair, taken after the master gain and limiter.
+struct BoothTap {
+    from: [u32; 2],
+    to: BoothTo,
+}
+
+enum BoothTo {
+    /// Other channels of the same stream.
+    Channels([u32; 2]),
+    /// Another device, on its own clock.
+    Device(DriftWriter),
+}
+
+impl BoothTap {
+    /// No allocation.
+    fn copy(&mut self, out: &mut [f32], channels: usize) {
+        for frame in out.chunks_exact_mut(channels) {
+            let l = frame.get(self.from[0] as usize).copied().unwrap_or(0.0);
+            let r = frame.get(self.from[1] as usize).copied().unwrap_or(l);
+            match &mut self.to {
+                BoothTo::Channels(to) => route_into(&[l, r], frame, Some(&to[..])),
+                BoothTo::Device(w) => {
+                    w.push_frame(l, r);
+                }
+            }
+        }
+    }
+}
+
+struct BoothFeed {
+    reader: DriftReader,
+    to: [u32; 2],
+    /// Stereo, `PROGRAM_BLOCK` frames.
+    scratch: Vec<f32>,
+}
+
+impl BoothFeed {
+    /// Adds into `out` (at most `PROGRAM_BLOCK` frames). No allocation.
+    fn add(&mut self, out: &mut [f32], channels: usize) {
+        let frames = out.len() / channels;
+        self.reader.read(&mut self.scratch, frames);
+        for (frame, s) in out.chunks_exact_mut(channels).zip(self.scratch.chunks_exact(2)) {
+            route_into(s, frame, Some(&self.to[..]));
+        }
+    }
 }
 
 /// What a callback hands back to the engine thread to be freed there.
@@ -238,6 +301,9 @@ enum Garbage {
     Send(DriftWriter),
     Remote(Remote),
     Input(InputBus),
+    Route(Option<Vec<u32>>),
+    Tap(BoothTap),
+    Feed(BoothFeed),
 }
 
 /// Last block's levels, written by a callback.
@@ -466,6 +532,10 @@ impl Engine {
             want_program: false,
             events: ev_tx.clone(),
             selected: None,
+            main_pair: None,
+            booth: None,
+            booth_wired: None,
+            retired: HashSet::new(),
             jobs: HashMap::new(),
             abandoned: HashMap::new(),
             next_job: 0,
@@ -688,6 +758,13 @@ impl EngineHandle {
         self.send(Cmd::Select(name));
     }
 
+    /// `main_pair`: the channels plays that follow the main device (and monitored inputs) use,
+    /// None for the first ones; playing voices move at once. `booth`: a copy of that pair, at the
+    /// same level, to another device or channel pair (None: no booth). Program is not affected.
+    pub fn set_outputs(&self, main_pair: Option<[u32; 2]>, booth: Option<CueRoute>) {
+        self.send(Cmd::Outputs(main_pair, booth));
+    }
+
     /// The last enumeration: sorted by name, ids are positions (they change with the list).
     pub fn devices(&self) -> Vec<DeviceInfo> {
         self.inner.shared.devices.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -785,6 +862,9 @@ struct Device {
     has_bus: bool,
     /// The bus generation its Program sends are wired to (0: none).
     wired: u64,
+    /// Its callback holds a booth tap / feed.
+    booth_tap: bool,
+    booth_feed: bool,
 }
 
 impl Device {
@@ -825,7 +905,7 @@ impl Device {
 }
 
 /// Opens a device stream. Touches no engine state: it runs on a helper thread.
-fn open_device(factory: &dyn SinkFactory, name: &str, buffer_frames: u32, want_channels: Option<u16>, master: &Arc<AtomicU32>) -> Result<Device, SinkError> {
+fn open_device(factory: &dyn SinkFactory, name: &str, buffer_frames: u32, want_channels: Option<u16>, sample_rate: Option<u32>, master: &Arc<AtomicU32>) -> Result<Device, SinkError> {
     let (cmds, cmd_rx) = RingBuffer::new(CMD_QUEUE);
     let (ret_tx, returned) = RingBuffer::new(MAX_VOICES + 64);
     let levels = Arc::new(Levels::default());
@@ -846,9 +926,11 @@ fn open_device(factory: &dyn SinkFactory, name: &str, buffer_frames: u32, want_c
         prog: vec![0.0; PROGRAM_BLOCK * 2],
         bus: None,
         sends: None,
+        tap: None,
+        feed: None,
     };
     let f: RenderFn = Box::new(move |out| render.run(out));
-    let sink = factory.open(name, buffer_frames, want_channels, f)?;
+    let sink = factory.open(name, buffer_frames, want_channels, sample_rate, f)?;
     let (rate, ch) = (sink.sample_rate(), sink.channels());
     if rate == 0 || ch == 0 {
         return Err(SinkError::Open(format!("device reports {rate} Hz, {ch} channels")));
@@ -856,21 +938,50 @@ fn open_device(factory: &dyn SinkFactory, name: &str, buffer_frames: u32, want_c
     rate_cell.store(rate, Relaxed); // before `channels`, whose Release publishes it
     channels.store(ch as usize, Release);
     let beat_seen = (0, Instant::now());
-    Ok(Device { sink, rate, cmds, pending: VecDeque::new(), returned, in_flight: 0, levels, stats, adds_sent: 0, beat_seen, fallback: false, serial: 0, has_bus: false, wired: 0 })
+    Ok(Device { sink, rate, cmds, pending: VecDeque::new(), returned, in_flight: 0, levels, stats, adds_sent: 0, beat_seen, fallback: false, serial: 0, has_bus: false, wired: 0, booth_tap: false, booth_feed: false })
 }
 
 /// Opens `key` ("" is the system default) the way the old engine recovered from PaMacCore -9986:
 /// retry once after 200 ms; then, if nothing plays anywhere, rebuild the host and look the name up
-/// again; finally fall back to the default device with 2 channels (the returned device is then
-/// marked `fallback`). Runs on a helper thread; `idle` is asked at the moment of failure, and
-/// `progress` restarts the engine's deadline before each new attempt.
-fn open_with_recovery(factory: &dyn SinkFactory, key: &str, buffer_frames: u32, master: &Arc<AtomicU32>, idle: &dyn Fn() -> bool, progress: &dyn Fn()) -> Result<Device, String> {
-    let name = if key.is_empty() { factory.default_name().ok_or("no audio output device")? } else { key.to_string() };
+/// again; finally (when `fall_back`) fall back to the default device with 2 channels (the returned
+/// device is then marked `fallback`). A busy driver is only waited for: never another device.
+/// Runs on a helper thread; `idle` is asked at the moment of failure, and `progress` restarts the
+/// engine's deadline before each new attempt.
+#[allow(clippy::too_many_arguments)]
+fn open_with_recovery(
+    factory: &dyn SinkFactory,
+    key: &str,
+    buffer_frames: u32,
+    sample_rate: Option<u32>,
+    fall_back: bool,
+    master: &Arc<AtomicU32>,
+    idle: &dyn Fn() -> bool,
+    progress: &dyn Fn(),
+) -> Result<Device, SinkError> {
+    let none = || SinkError::Open("no audio output device".into());
+    let name = if key.is_empty() { factory.default_name().ok_or_else(none)? } else { key.to_string() };
     let open = |name: &str, channels: Option<u16>| {
-        open_device(factory, name, buffer_frames, channels, master).inspect_err(|e| tracing::warn!(device = name, error = %e, "cannot open output device"))
+        // A device that refuses the asked rate still opens at its own.
+        open_device(factory, name, buffer_frames, channels, sample_rate, master)
+            .or_else(|e| match sample_rate {
+                Some(_) if !matches!(e, SinkError::Busy(_)) => open_device(factory, name, buffer_frames, channels, None, master),
+                _ => Err(e),
+            })
+            .inspect_err(|e| tracing::warn!(device = name, error = %e, "cannot open output device"))
     };
-    if let Ok(d) = open(&name, None) {
-        return Ok(d);
+    let mut first = open(&name, None);
+    for _ in 0..BUSY_RETRIES {
+        if !matches!(first, Err(SinkError::Busy(_))) {
+            break;
+        }
+        thread::sleep(OPEN_RETRY_DELAY);
+        progress();
+        first = open(&name, None);
+    }
+    match first {
+        Ok(d) => return Ok(d),
+        Err(e @ SinkError::Busy(_)) => return Err(e),
+        Err(_) => {}
     }
     thread::sleep(OPEN_RETRY_DELAY);
     progress();
@@ -892,15 +1003,21 @@ fn open_with_recovery(factory: &dyn SinkFactory, key: &str, buffer_frames: u32, 
             tracing::warn!(device = %name, "device is no longer present");
         }
     }
+    if !fall_back {
+        return Err(SinkError::Open(format!("cannot open {name}")));
+    }
     progress();
-    let fallback = factory.default_name().ok_or("no audio output device")?;
+    let fallback = factory.default_name().ok_or_else(none)?;
     tracing::warn!(device = %name, %fallback, "falling back to the default output device with 2 channels");
     open(&fallback, Some(2))
         .map(|mut d| {
             d.fallback = fallback != name;
             d
         })
-        .map_err(|e| format!("cannot open output device: {e}"))
+        .map_err(|e| match e {
+            SinkError::Busy(m) => SinkError::Busy(m),
+            e => SinkError::Open(format!("cannot open output device: {e}")),
+        })
 }
 
 /// State owned by one device callback. `run` must not allocate, free, lock, log or block.
@@ -922,6 +1039,9 @@ struct Render {
     bus: Option<ProgramBus>,
     /// Another device sends its Program sends to the main device through this ring.
     sends: Option<DriftWriter>,
+    /// The booth copy out of this (main) device, and into this one.
+    tap: Option<BoothTap>,
+    feed: Option<BoothFeed>,
 }
 
 impl Render {
@@ -955,6 +1075,13 @@ impl Render {
             }
             // ponytail: levels of the last chunk; one chunk unless a block exceeds PROGRAM_BLOCK.
             self.levels.store(finish_bus(&mut self.master_gain, chunk, channels));
+            // Booth last: it is the finished mix, and it never reaches Program or the meters.
+            if let Some(tap) = &mut self.tap {
+                tap.copy(chunk, channels);
+            }
+            if let Some(feed) = &mut self.feed {
+                feed.add(chunk, channels);
+            }
         }
     }
 
@@ -1035,6 +1162,28 @@ impl Render {
                     self.give_back(Garbage::Remote(r));
                 }
             }
+            AudioCmd::Route(id, channels) => {
+                let old = match self.voice(id) {
+                    Some(v) => std::mem::replace(&mut v.out_channels, channels),
+                    None => channels,
+                };
+                self.give_back(Garbage::Route(old));
+            }
+            AudioCmd::MonitorPair(pair) => {
+                if let Some(b) = &mut self.bus {
+                    b.monitor_pair = pair;
+                }
+            }
+            AudioCmd::BoothTap(tap) => {
+                if let Some(old) = std::mem::replace(&mut self.tap, tap) {
+                    self.give_back(Garbage::Tap(old));
+                }
+            }
+            AudioCmd::BoothFeed(feed) => {
+                if let Some(old) = std::mem::replace(&mut self.feed, feed) {
+                    self.give_back(Garbage::Feed(old));
+                }
+            }
             AudioCmd::AddInput(i) => {
                 let rejected = match &mut self.bus {
                     Some(b) => b.add_input(i).err(),
@@ -1084,11 +1233,11 @@ enum JobKind {
 enum JobMsg {
     /// The job started another attempt: its deadline restarts.
     Progress,
-    Opened(Result<Device, String>),
+    Opened(Result<Device, SinkError>),
     Closed,
     Listed(Vec<DeviceInfo>, Vec<DeviceInfo>),
     /// (input id, open token, the stream, the ring's reader for the main device)
-    InputOpened(u64, u64, Result<Box<dyn InputStream>, String>, super::drift::DriftReader),
+    InputOpened(u64, u64, Result<Box<dyn InputStream>, SinkError>, DriftReader),
     Panicked,
 }
 
@@ -1134,6 +1283,12 @@ struct Worker {
     events: Sender<EngineEvent>,
     /// Device for plays that name none (None: the system default).
     selected: Option<String>,
+    main_pair: Option<[u32; 2]>,
+    booth: Option<CueRoute>,
+    /// The booth copy as wired: (main serial, booth serial, from, to).
+    booth_wired: Option<(u64, u64, [u32; 2], [u32; 2])>,
+    /// Former main outputs, closed once nothing plays on them (releases an ASIO driver).
+    retired: HashSet<String>,
     jobs: HashMap<u64, Job>,
     /// Jobs past their deadline. Their device stays unusable until the stuck call returns, so a
     /// wedged device never piles up threads.
@@ -1306,6 +1461,23 @@ impl Worker {
         self.selected.clone().unwrap_or_default()
     }
 
+    /// The stream a device name goes to ("" is the system default). A name that is the main
+    /// device's own gets the main stream: one device never opens twice.
+    fn key_for(&self, name: Option<&str>) -> String {
+        let main = self.main_key();
+        let Some(name) = name.filter(|n| *n != main) else { return main };
+        let is_main = match self.devices.get(&main) {
+            Some(Slot::Open(d)) => d.sink.name() == name,
+            Some(Slot::Opening(_)) => main.is_empty() && lk(&self.shared.devices).iter().any(|d| d.is_default && d.name == name),
+            None => false,
+        };
+        if is_main {
+            main
+        } else {
+            name.to_string()
+        }
+    }
+
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Play(id, req) => self.try_play(id, req),
@@ -1385,8 +1557,20 @@ impl Worker {
                 self.patch_queued(&path, |_, r| (r.filter_type, r.filter_hz) = (kind, hz));
                 self.for_path(&path, |e| AudioCmd::Filter(e.id, kind, hz, e.rate));
             }
+            Cmd::Outputs(pair, booth) => {
+                self.booth = booth;
+                if pair != self.main_pair {
+                    self.main_pair = pair;
+                    self.apply_main_pair();
+                }
+                self.rewire();
+            }
             Cmd::Select(name) => {
+                let old = self.main_key();
                 self.selected = name;
+                if old != self.main_key() {
+                    self.retired.insert(old);
+                }
                 let key = self.selected.clone().unwrap_or_default();
                 self.retry_fallbacks(); // the device may be back; the list is refreshed below
                 if !self.devices.contains_key(&key) {
@@ -1472,6 +1656,107 @@ impl Worker {
         }
     }
 
+    /// Moves what follows the main pair (voices and monitored inputs) onto it, live.
+    fn apply_main_pair(&mut self) {
+        let main = self.main_key();
+        let pair = self.main_pair;
+        let Some(Slot::Open(d)) = self.devices.get_mut(&main) else { return };
+        d.send(AudioCmd::MonitorPair(pair));
+        for e in lock(&self.shared).voices.iter().filter(|e| e.device == main) {
+            if e.req.device_name.is_none() && e.req.output_channels.is_none() {
+                d.send(AudioCmd::Route(e.id, pair.map(|p| p.to_vec())));
+            }
+        }
+    }
+
+    /// Connects the booth copy as chosen, opening its device when needed. A booth that cannot
+    /// have its own device gets nothing (never another device's speakers).
+    fn wire_booth(&mut self) {
+        let main = self.main_key();
+        let from = self.main_pair.unwrap_or([0, 1]);
+        let mut want = None;
+        if let Some(route) = self.booth.clone() {
+            let key = self.key_for(Some(&route.device));
+            let to = match route.channels.as_deref() {
+                Some([a, b, ..]) => [*a, *b],
+                _ => [0, 1],
+            };
+            let serial_of = |s: Option<&Slot>| match s {
+                Some(Slot::Open(d)) if !d.fallback || d.has_bus => Some((d.serial, d.rate)),
+                _ => None,
+            };
+            if !self.devices.contains_key(&key) && key != main {
+                if let Err(reason) = self.start_open_as(&key, false) {
+                    tracing::warn!(device = %key, %reason, "cannot open the booth device");
+                }
+            }
+            let main_dev = match self.devices.get(&main) {
+                Some(Slot::Open(d)) => Some((d.serial, d.rate)),
+                _ => None,
+            };
+            let booth_dev = if key == main { main_dev } else { serial_of(self.devices.get(&key)) };
+            if let (Some(m), Some(b)) = (main_dev, booth_dev) {
+                // The main pair itself would only double the main output.
+                if key != main || to != from {
+                    want = Some((key, m, b, to));
+                }
+            }
+        }
+        let wired = want.as_ref().map(|(_, m, b, to)| (m.0, b.0, from, *to));
+        if wired == self.booth_wired {
+            return;
+        }
+        self.booth_wired = wired;
+        for slot in self.devices.values_mut() {
+            if let Slot::Open(d) = slot {
+                if std::mem::take(&mut d.booth_tap) {
+                    d.send(AudioCmd::BoothTap(None));
+                }
+                if std::mem::take(&mut d.booth_feed) {
+                    d.send(AudioCmd::BoothFeed(None));
+                }
+            }
+        }
+        let Some((key, m, b, to)) = want else { return };
+        let dest = if key == main {
+            BoothTo::Channels(to)
+        } else {
+            let (w, mut reader) = drift_ring(RING_FRAMES);
+            reader.set_rates(m.1, b.1, DRIFT_TARGET_S);
+            if let Some(Slot::Open(d)) = self.devices.get_mut(&key) {
+                d.send(AudioCmd::BoothFeed(Some(BoothFeed { reader, to, scratch: vec![0.0; PROGRAM_BLOCK * 2] })));
+                d.booth_feed = true;
+            }
+            BoothTo::Device(w)
+        };
+        if let Some(Slot::Open(d)) = self.devices.get_mut(&main) {
+            d.send(AudioCmd::BoothTap(Some(BoothTap { from, to: dest })));
+            d.booth_tap = true;
+        }
+    }
+
+    /// Closes former main outputs that nothing uses any more.
+    fn close_retired(&mut self) {
+        if self.retired.is_empty() {
+            return;
+        }
+        let main = self.main_key();
+        let booth = self.booth.as_ref().map(|r| self.key_for(Some(&r.device)));
+        for key in self.retired.clone() {
+            if key == main || Some(&key) == booth.as_ref() {
+                self.retired.remove(&key);
+                continue;
+            }
+            if matches!(self.devices.get(&key), Some(Slot::Opening(_))) || lock(&self.shared).voices.iter().any(|e| e.device == key) {
+                continue;
+            }
+            self.retired.remove(&key);
+            if let Some(Slot::Open(dev)) = self.devices.remove(&key) {
+                self.close_device(key, dev);
+            }
+        }
+    }
+
     fn try_play(&mut self, id: u64, req: PlayRequest) {
         self.try_start(id, req, None);
     }
@@ -1495,7 +1780,7 @@ impl Worker {
         let path = Path::new(&req.path);
         // A cheap check, so a missing file fails before opening a device; decoding comes later.
         std::fs::metadata(path).map_err(|e| decode_reason(&DecodeError::Io(e)).to_string())?;
-        let key = req.device_name.clone().or_else(|| self.selected.clone()).unwrap_or_default();
+        let key = self.key_for(req.device_name.as_deref());
         let rate = match self.devices.get_mut(&key) {
             Some(Slot::Open(d)) => d.rate,
             Some(Slot::Opening(plays)) => {
@@ -1544,7 +1829,8 @@ impl Worker {
         let params = VoiceParams {
             volume: sane_volume(req.volume),
             looping: req.looping,
-            out_channels: req.output_channels.clone(),
+            // Plays that name no device and no channels follow the main pair.
+            out_channels: req.output_channels.clone().or_else(|| self.main_pair.filter(|_| req.device_name.is_none()).map(|p| p.to_vec())),
             filter_type: req.filter_type,
             filter_freq: req.filter_hz,
             fade_in_frames: ms_to_frames(req.fade_in_ms, rate),
@@ -1654,13 +1940,18 @@ impl Worker {
 
     /// Starts opening `key` on a helper thread; plays queue in its `Opening` slot meanwhile.
     fn start_open(&mut self, key: &str) -> Result<(), String> {
+        self.start_open_as(key, true)
+    }
+
+    fn start_open_as(&mut self, key: &str, fall_back: bool) -> Result<(), String> {
         if self.blocked(key) {
             return Err(NOT_RESPONDING.into());
         }
         let (factory, master, frames, k, shared) = (self.factory.clone(), self.master.clone(), self.settings.buffer_frames, key.to_string(), self.shared.clone());
+        let rate = self.settings.sample_rate;
         let job = move |progress: &dyn Fn()| {
             let idle = || lock(&shared).voices.is_empty();
-            JobMsg::Opened(open_with_recovery(&*factory, &k, frames, &master, &idle, progress))
+            JobMsg::Opened(open_with_recovery(&*factory, &k, frames, rate, fall_back, &master, &idle, progress))
         };
         if !self.spawn_job(JobKind::Open(key.into()), job) {
             return Err("cannot start an audio thread".into());
@@ -1717,7 +2008,7 @@ impl Worker {
         };
         match (job.kind, msg) {
             (JobKind::Open(key), JobMsg::Opened(res)) => self.opened(key, res),
-            (JobKind::Open(key), _) => self.opened(key, Err("cannot open output device".into())),
+            (JobKind::Open(key), _) => self.opened(key, Err(SinkError::Open("cannot open output device".into()))),
             (JobKind::List, JobMsg::Listed(list, inputs)) => self.listed(list, inputs),
             (_, JobMsg::InputOpened(input, token, res, reader)) => self.input_opened(input, token, res, reader),
             (JobKind::OpenInput(input), _) => self.input_failed(input, "cannot open input device"),
@@ -1725,7 +2016,7 @@ impl Worker {
         }
     }
 
-    fn opened(&mut self, key: String, res: Result<Device, String>) {
+    fn opened(&mut self, key: String, res: Result<Device, SinkError>) {
         let plays = match self.devices.remove(&key) {
             Some(Slot::Opening(plays)) => plays,
             _ => Vec::new(),
@@ -1733,7 +2024,6 @@ impl Worker {
         match res {
             Ok(mut dev) => {
                 tracing::info!(device = %key, actual = %dev.sink.name(), rate = dev.rate, channels = dev.sink.channels(), "output device open");
-                self.emit(EngineEvent::OutputRate(dev.rate));
                 lock(&self.shared).levels.push(dev.levels.clone());
                 dev.serial = self.next_serial;
                 self.next_serial += 1;
@@ -1744,10 +2034,21 @@ impl Worker {
                     self.try_play(id, req);
                 }
             }
-            Err(reason) => {
+            Err(e) => {
+                let reason = e.to_string();
                 tracing::error!(device = %key, %reason, "cannot open output device");
+                if matches!(e, SinkError::Busy(_)) {
+                    self.emit(EngineEvent::Notice(reason.clone()));
+                }
+                let off_main = matches!(e, SinkError::Busy(_)) && key != self.main_key();
                 for (id, req) in plays {
-                    self.emit_for(id, EngineEvent::PlayFailed { path: req.path, reason: reason.clone() });
+                    if off_main && req.to_program && !is_cue(id) {
+                        // An output choice never takes a sound off air: it plays on the main
+                        // stream into Program only (no channels, so no speakers).
+                        self.try_play(id, PlayRequest { device_name: None, output_channels: Some(Vec::new()), ..req });
+                    } else {
+                        self.emit_for(id, EngineEvent::PlayFailed { path: req.path, reason: reason.clone() });
+                    }
                 }
             }
         }
@@ -1807,7 +2108,9 @@ impl Worker {
             Some(Slot::Open(m)) => {
                 if !m.has_bus {
                     self.bus_gen += 1;
-                    let (bus, tap) = ProgramBus::new(m.rate, self.program.clone());
+                    let (mut bus, tap) = ProgramBus::new(m.rate, self.program.clone());
+                    bus.monitor_pair = self.main_pair;
+                    let _ = self.events.send(EngineEvent::OutputRate(m.rate));
                     m.send(AudioCmd::SetSend(None));
                     m.send(AudioCmd::SetBus(Some(bus)));
                     (m.has_bus, m.wired) = (true, self.bus_gen);
@@ -1848,6 +2151,7 @@ impl Worker {
                 m.send(AudioCmd::AddRemote(r));
             }
         }
+        self.wire_booth();
         let stale: Vec<u64> = self.inputs.iter().filter(|(_, s)| s.gen != gen).map(|(id, _)| *id).collect();
         for id in stale {
             self.wire_input(id, main_rate);
@@ -1882,19 +2186,22 @@ impl Worker {
             }
         });
         let f = self.factory.clone();
-        let job = move |_: &dyn Fn()| JobMsg::InputOpened(id, token, f.open_input(&name, capture).map_err(|e| e.to_string()), reader);
+        let job = move |_: &dyn Fn()| JobMsg::InputOpened(id, token, f.open_input(&name, capture), reader);
         if !self.spawn_job(JobKind::OpenInput(id), job) {
             self.input_failed(id, "cannot start an audio thread");
         }
     }
 
-    fn input_opened(&mut self, id: u64, token: u64, res: Result<Box<dyn InputStream>, String>, mut reader: super::drift::DriftReader) {
+    fn input_opened(&mut self, id: u64, token: u64, res: Result<Box<dyn InputStream>, SinkError>, mut reader: DriftReader) {
         let current = self.inputs.get(&id).is_some_and(|s| s.token == token && s.gen == self.bus_gen);
         let stream = match res {
             Ok(stream) => stream,
-            Err(reason) => {
+            Err(e) => {
                 if current {
-                    self.input_failed(id, &reason);
+                    if matches!(e, SinkError::Busy(_)) {
+                        self.emit(EngineEvent::Notice(e.to_string()));
+                    }
+                    self.input_failed(id, &e.to_string());
                 }
                 return;
             }
@@ -2151,6 +2458,7 @@ impl Worker {
             self.input_failed(id, "input device lost");
         }
         self.announce();
+        self.close_retired();
         if !self.shared.reaper_paused.load(SeqCst) {
             // Only voices already announced: one that ended before it was adopted still gets its
             // `VoiceStarted` first (a clip shorter than a block).

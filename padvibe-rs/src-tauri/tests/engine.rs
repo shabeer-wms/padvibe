@@ -1,4 +1,4 @@
-use padvibe_lib::audio::engine::{Engine, EngineEvent, EngineHandle, EngineSettings, PlayRequest, STOPPED_BEFORE_START};
+use padvibe_lib::audio::engine::{CueRoute, Engine, EngineEvent, EngineHandle, EngineSettings, PlayRequest, STOPPED_BEFORE_START};
 use padvibe_lib::audio::program::InputConfig;
 use padvibe_lib::audio::sink::{NullSinkFactory, SinkFactory};
 use padvibe_lib::model::FilterType;
@@ -629,6 +629,8 @@ fn render_callback_never_allocates_or_frees() {
     r.h.set_filter(&long, FilterType::LowPass, 2000.0);
     r.h.seek_path(&long, 0.25);
     r.h.set_program_send(&long, true, 0.7);
+    // A live re-route, the booth tap and its feed on the other device.
+    r.h.set_outputs(Some([1, 0]), Some(CueRoute { device: "Other".into(), channels: Some(vec![0, 1]) }));
     r.h.stop_path(&o); // a hand-back from the other device too
     assert!(matches!(r.barrier()[..], [EngineEvent::VoiceFinished { voice, .. }] if voice == other)); // every command above is queued
     // One pump per callback applies Remove x3, loop, volume, filter, seek and send, and ends the blip.

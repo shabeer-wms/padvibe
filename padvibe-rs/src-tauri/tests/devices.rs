@@ -115,7 +115,7 @@ impl SinkFactory for Faulty {
         self.rebuilds.fetch_add(1, SeqCst);
     }
 
-    fn open(&self, name: &str, buffer_frames: u32, channels: Option<u16>, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError> {
+    fn open(&self, name: &str, buffer_frames: u32, channels: Option<u16>, sample_rate: Option<u32>, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError> {
         lock(&self.opens).push((name.into(), channels, Instant::now()));
         let gate = lock(&self.hang_open).get(name).cloned();
         if let Some(gate) = gate {
@@ -134,7 +134,7 @@ impl SinkFactory for Faulty {
         }
         let (rate, ch) = lock(&self.devices).iter().find(|d| d.0 == name).map(|d| (d.1, d.2)).ok_or_else(|| SinkError::NotFound(name.into()))?;
         let null = Arc::new(NullSinkFactory::new(&[(name, rate, ch)]));
-        let inner = null.open(name, buffer_frames, channels, render)?;
+        let inner = null.open(name, buffer_frames, channels, sample_rate, render)?;
         let lost = Arc::new(AtomicBool::new(false));
         lock(&self.lost).insert(name.into(), lost.clone());
         lock(&self.nulls).insert(name.into(), null);

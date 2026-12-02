@@ -23,13 +23,16 @@ pub type CaptureFn = Box<dyn FnMut(&[f32], usize) + Send>;
 pub enum SinkError {
     NotFound(String),
     Open(String),
+    /// Another driver holds the hardware (only one ASIO driver can be open): never retried onto
+    /// another device.
+    Busy(String),
 }
 
 impl std::fmt::Display for SinkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SinkError::NotFound(name) => write!(f, "device not found: {name}"),
-            SinkError::Open(m) => write!(f, "{m}"),
+            SinkError::Open(m) | SinkError::Busy(m) => write!(f, "{m}"),
         }
     }
 }
@@ -43,7 +46,8 @@ pub trait SinkFactory: Send + Sync {
     fn default_name(&self) -> Option<String>;
     /// Opens and starts a stream that calls `render` for every block. Dropping the sink closes it.
     /// `channels`: ask for that many output channels instead of the device's default.
-    fn open(&self, name: &str, buffer_frames: u32, channels: Option<u16>, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError>;
+    /// `sample_rate`: ask for that rate; the device's default when it does not support it.
+    fn open(&self, name: &str, buffer_frames: u32, channels: Option<u16>, sample_rate: Option<u32>, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError>;
     /// Drops and recreates the host's view of the devices (recovery after repeated open failures).
     fn rebuild(&self) {}
     /// Input (capture) devices, raw.
@@ -96,6 +100,10 @@ pub struct NullSinkFactory {
     open_inputs: OpenInputs,
     fail_next: AtomicBool,
     serial: AtomicU64,
+    /// Rates a device takes besides its default.
+    rates: Vec<(String, u32)>,
+    /// Devices that refuse to open as `SinkError::Busy`.
+    busy: Vec<String>,
 }
 
 impl Default for NullSinkFactory {
@@ -114,7 +122,21 @@ impl NullSinkFactory {
             open_inputs: Default::default(),
             fail_next: AtomicBool::new(false),
             serial: AtomicU64::new(0),
+            rates: Vec::new(),
+            busy: Vec::new(),
         }
+    }
+
+    /// `device` also takes `rate`.
+    pub fn with_rate(mut self, device: &str, rate: u32) -> Self {
+        self.rates.push((device.to_string(), rate));
+        self
+    }
+
+    /// `device` refuses to open, as a second ASIO driver does.
+    pub fn with_busy(mut self, device: &str) -> Self {
+        self.busy.push(device.to_string());
+        self
     }
 
     /// Adds input devices: (name, sample rate, channels).
@@ -185,15 +207,19 @@ impl SinkFactory for NullSinkFactory {
     }
 
     /// The latest stream opened on a name is the one `pump` runs.
-    fn open(&self, name: &str, _buffer_frames: u32, channels: Option<u16>, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError> {
+    fn open(&self, name: &str, _buffer_frames: u32, channels: Option<u16>, sample_rate: Option<u32>, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError> {
+        if self.busy.iter().any(|b| b == name) {
+            return Err(SinkError::Busy(format!("{name}: another driver is in use")));
+        }
         if self.fail_next.swap(false, Ordering::SeqCst) {
             return Err(SinkError::Open("simulated open failure".into()));
         }
         let (_, rate, ch) = self.devices.iter().find(|d| d.0 == name).ok_or_else(|| SinkError::NotFound(name.into()))?;
         let channels = channels.unwrap_or(*ch);
+        let rate = sample_rate.filter(|r| self.rates.iter().any(|(n, x)| n == name && x == r)).unwrap_or(*rate);
         let serial = self.serial.fetch_add(1, Ordering::SeqCst);
         lock(&self.open).insert(name.to_string(), (Arc::new(Mutex::new(render)), channels as usize, serial));
-        Ok(Box::new(NullSink { name: name.to_string(), rate: *rate, channels, serial, open: self.open.clone() }))
+        Ok(Box::new(NullSink { name: name.to_string(), rate, channels, serial, open: self.open.clone() }))
     }
 
     fn list_inputs(&self) -> Vec<DeviceInfo> {
