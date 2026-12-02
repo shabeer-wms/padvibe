@@ -299,18 +299,36 @@ fn state_name(s: StreamState) -> &'static str {
     }
 }
 
+/// Accepts what people paste from a server page (`http://host:8001/main`): drops the scheme and
+/// anything after the host. `https://` also means TLS.
+fn clean_host(raw: &str) -> (String, Option<bool>) {
+    let raw = raw.trim();
+    let (rest, tls) = match raw.split_once("://") {
+        Some((scheme, rest)) => (rest, Some(scheme.eq_ignore_ascii_case("https"))),
+        None => (raw, None),
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = match host.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') => h,
+        _ => host,
+    };
+    (host.to_string(), tls)
+}
+
 fn to_config(p: &StreamProfile) -> StreamConfig {
+    let (host, scheme_tls) = clean_host(&p.host);
     StreamConfig {
         kind: match p.kind {
             ProfileKind::LibretimeMain => StreamKind::LibretimeMain,
             ProfileKind::LibretimeShow => StreamKind::LibretimeShow,
             ProfileKind::Icecast => StreamKind::Icecast,
         },
-        host: p.host.trim().to_string(),
+        host,
         port: p.port,
         mount: p.mount.trim().to_string(),
         user: p.user.trim().to_string(),
-        tls: p.tls,
+        tls: scheme_tls.unwrap_or(p.tls),
         format: match p.format {
             ProfileFormat::Mp3 => StreamFormat::Mp3,
             ProfileFormat::Opus => StreamFormat::Opus,
@@ -505,7 +523,11 @@ impl Controller {
         if profile.name.trim().is_empty() {
             return Err(CtlError::EmptyName);
         }
-        to_config(&profile).validate().map_err(CtlError::Broadcast)?;
+        let mut profile = profile;
+        let cfg = to_config(&profile);
+        cfg.validate().map_err(CtlError::Broadcast)?;
+        profile.host = cfg.host.clone();
+        profile.tls = cfg.tls;
         let old_ref = match profile.id {
             Some(id) => self.broadcast.profile(id)?.secret_ref.clone(),
             None => None,
@@ -785,5 +807,18 @@ impl Controller {
             cue_channels: b.cue_channels,
             auto_connect: b.auto_connect,
         }
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::clean_host;
+
+    #[test]
+    fn strips_scheme_port_and_path() {
+        assert_eq!(clean_host("http://air.peaceradio.com"), ("air.peaceradio.com".into(), Some(false)));
+        assert_eq!(clean_host("https://a.b:8001/main"), ("a.b".into(), Some(true)));
+        assert_eq!(clean_host(" air.peaceradio.com:8001 "), ("air.peaceradio.com".into(), None));
+        assert_eq!(clean_host("user@h.example/x"), ("h.example".into(), None));
     }
 }
