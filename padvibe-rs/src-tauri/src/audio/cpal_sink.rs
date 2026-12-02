@@ -8,7 +8,7 @@
 //! and a reopen of the same device never overlaps the native close.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -24,6 +24,32 @@ const SCRATCH_FRAMES: usize = 4096;
 #[derive(Default)]
 pub struct CpalSinkFactory;
 
+/// The audio host (driver API) every call uses; None is the platform default.
+static SELECTED_HOST: Mutex<Option<cpal::HostId>> = Mutex::new(None);
+
+/// The host named `name` among `available` ("default", unknown or unavailable: None).
+fn resolve_host(name: &str, available: &[cpal::HostId]) -> Option<cpal::HostId> {
+    available.iter().copied().find(|h| h.name().eq_ignore_ascii_case(name))
+}
+
+/// Selects the host for later calls: "default", or the name of one of `available_host_names`.
+/// An unknown name selects the default. Returns whether a named host was selected.
+pub fn select_host(name: &str) -> bool {
+    let id = resolve_host(name, &cpal::available_hosts());
+    *SELECTED_HOST.lock().unwrap_or_else(|e| e.into_inner()) = id;
+    id.is_some()
+}
+
+/// Names of the hosts this build can use (ASIO appears only in builds with the `asio` feature).
+pub fn available_host_names() -> Vec<String> {
+    cpal::available_hosts().iter().map(|h| h.name().to_string()).collect()
+}
+
+fn host() -> cpal::Host {
+    let id = *SELECTED_HOST.lock().unwrap_or_else(|e| e.into_inner());
+    id.and_then(|id| cpal::host_from_id(id).ok()).unwrap_or_else(cpal::default_host)
+}
+
 fn device_name(d: &cpal::Device) -> String {
     d.description().map(|x| x.name().to_string()).unwrap_or_else(|_| d.to_string())
 }
@@ -38,7 +64,7 @@ fn find_input(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
 
 impl SinkFactory for CpalSinkFactory {
     fn list(&self) -> Vec<DeviceInfo> {
-        let host = cpal::default_host();
+        let host = host();
         let default = host.default_output_device().map(|d| device_name(&d));
         let Ok(devices) = host.output_devices() else {
             return Vec::new();
@@ -58,7 +84,7 @@ impl SinkFactory for CpalSinkFactory {
     }
 
     fn default_name(&self) -> Option<String> {
-        cpal::default_host().default_output_device().map(|d| device_name(&d))
+        host().default_output_device().map(|d| device_name(&d))
     }
 
     fn open(&self, name: &str, buffer_frames: u32, channels: Option<u16>, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError> {
@@ -88,7 +114,7 @@ impl SinkFactory for CpalSinkFactory {
     }
 
     fn list_inputs(&self) -> Vec<DeviceInfo> {
-        let host = cpal::default_host();
+        let host = host();
         let default = host.default_input_device().map(|d| device_name(&d));
         let Ok(devices) = host.input_devices() else {
             return Vec::new();
@@ -138,7 +164,7 @@ impl SinkFactory for CpalSinkFactory {
 /// The device's widest config at its default rate (a Dante receiver exposes all its channels),
 /// else its default.
 fn start_input(name: &str, mut capture: CaptureFn, lost: Arc<AtomicBool>) -> Result<(cpal::Stream, u32, u16), SinkError> {
-    let host = cpal::default_host();
+    let host = host();
     let device = find_input(&host, name).ok_or_else(|| SinkError::NotFound(name.into()))?;
     let default = device.default_input_config().map_err(|e| SinkError::Open(e.to_string()))?;
     let rate = default.sample_rate();
@@ -207,7 +233,7 @@ fn pick_config(device: &cpal::Device, channels: Option<u16>) -> Result<Supported
 }
 
 fn start_stream(name: &str, buffer_frames: u32, channels: Option<u16>, mut render: RenderFn, lost: Arc<AtomicBool>) -> Result<(cpal::Stream, u32, u16), SinkError> {
-    let host = cpal::default_host();
+    let host = host();
     let device = find_output(&host, name).ok_or_else(|| SinkError::NotFound(name.into()))?;
     let supported = pick_config(&device, channels)?;
     let fixed = matches!(supported.buffer_size(), SupportedBufferSize::Range { min, max } if (*min..=*max).contains(&buffer_frames));
@@ -299,5 +325,25 @@ impl OutputSink for CpalSink {
     }
     fn failed(&self) -> bool {
         self.failed.load(Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_host_falls_back_to_default() {
+        let avail = cpal::available_hosts();
+        assert_eq!(resolve_host("default", &avail), None);
+        assert_eq!(resolve_host("NoSuchHost", &avail), None);
+        let first = avail[0];
+        assert_eq!(resolve_host(&first.name().to_lowercase(), &avail), Some(first));
+        assert!(!select_host("NoSuchHost"));
+        assert_eq!(host().id(), cpal::default_host().id());
+        assert!(select_host(first.name()));
+        assert_eq!(host().id(), first);
+        select_host("default");
+        assert_eq!(host().id(), cpal::default_host().id());
     }
 }

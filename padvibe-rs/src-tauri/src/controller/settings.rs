@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::api::webhook::valid_webhook_url;
+use crate::audio::cpal_sink;
 use crate::model::ThemeMode;
 
 const GRID_COLUMNS: [u8; 5] = [4, 5, 6, 8, 10];
@@ -19,6 +20,18 @@ pub fn stored_buffer_frames(storage: &Storage) -> u32 {
         .and_then(|v| v.parse().ok())
         .filter(|v| BUFFER_FRAMES.contains(v))
         .unwrap_or(EngineSettings::default().buffer_frames)
+}
+
+const HOST_KEY: &str = "audioHost";
+
+/// The stored audio host: "default" or a host name.
+pub fn stored_audio_host(storage: &Storage) -> String {
+    storage.get_setting(HOST_KEY).ok().flatten().filter(|v| !v.is_empty()).unwrap_or_else(|| "default".into())
+}
+
+/// Selects the stored audio host process-wide. Call before the first engine starts.
+pub fn apply_stored_audio_host(storage: &Storage) {
+    cpal_sink::select_host(&stored_audio_host(storage));
 }
 
 /// Only `true` and `false`.
@@ -69,6 +82,21 @@ impl Controller {
                 if frames != self.buffer_frames {
                     self.buffer_frames = frames;
                     self.emitter.notice(RESTART_TO_APPLY);
+                }
+                self.dirty = true;
+                return Ok(());
+            }
+            HOST_KEY => {
+                if value.is_empty() || value.len() > 64 {
+                    return Err(CtlError::InvalidValue);
+                }
+                self.saved("settings", self.storage.set_setting(HOST_KEY, value));
+                if value != self.audio_host {
+                    self.audio_host = value.to_string();
+                    cpal_sink::select_host(value);
+                    // Device names are per host: the old choice means nothing on the new one.
+                    self.settings.selected_audio_device_name = None;
+                    self.saved("settings", self.storage.save_settings(&self.settings));
                 }
                 self.dirty = true;
                 return Ok(());

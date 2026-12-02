@@ -31,8 +31,9 @@ const snap = (over: Partial<StateSnapshot> = {}): StateSnapshot => ({
   activeBank: 0, faders: [], masterVolume: 1,
   settings: {
     selectedAudioDeviceName: 'Scarlett', remoteEndpointUrl: '', webhookIntervalMs: 1000, gridColumns: 5,
-    themeMode: 'dark', midiDeviceName: null, bufferFrames: 256, padRemaining: true, globalHotkeys: false,
+    themeMode: 'dark', midiDeviceName: null, bufferFrames: 256, padRemaining: true, globalHotkeys: false, audioHost: 'default',
   },
+  audioHosts: ['WASAPI'],
   audioDevices: [
     { id: 0, name: 'Scarlett', channels: 2, isDefault: true, isSelected: true },
     { id: 1, name: 'Multi 8', channels: 8, isDefault: false, isSelected: false },
@@ -184,6 +185,17 @@ describe('settings dialog', () => {
     expect($('[aria-label="Buffer size"] [aria-pressed="true"]').textContent?.trim()).toBe('256');
     byText('[aria-label="Buffer size"] button', '128').click();
     expect(tauri.lastArgs('set_setting')).toEqual({ key: 'bufferFrames', value: '128' });
+  });
+
+  it('audio_driver_picker_only_with_several_hosts', () => {
+    open('audio');
+    expect(document.querySelector('[aria-label="Driver"]')).toBeNull();
+    document.body.innerHTML = '';
+    const { tauri } = open('audio', { audioHosts: ['WASAPI', 'ASIO'] });
+    expect($('[aria-label="Driver"] [aria-pressed="true"]').textContent?.trim()).toBe('Default');
+    byText('[aria-label="Driver"] button', 'ASIO').click();
+    expect(tauri.lastArgs('set_setting')).toEqual({ key: 'audioHost', value: 'ASIO' });
+    expect(document.body.textContent).toContain('same ASIO device');
   });
 
   it('midi_connects_disconnects_and_refreshes', () => {

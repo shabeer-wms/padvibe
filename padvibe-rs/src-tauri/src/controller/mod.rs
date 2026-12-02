@@ -41,7 +41,7 @@ mod settings;
 pub use broadcast::{BroadcastView, InputArg, InputDeviceView, InputView, Keychain, LogEntry, MemorySecrets, SecretStore, StereoLevel, StreamProfileView};
 pub use decks::{deck_gain, DeckLevel, DeckView, DecksView};
 pub use library::is_supported_audio;
-pub use settings::stored_buffer_frames;
+pub use settings::{apply_stored_audio_host, stored_buffer_frames};
 
 /// A start the engine has not confirmed by then is cancelled.
 const STARTING_EXPIRY: Duration = Duration::from_secs(2);
@@ -207,6 +207,7 @@ pub struct Controller {
     active: usize,
     master_volume: f64,
     buffer_frames: u32,
+    audio_host: String,
     /// Master levels of the latest engine snapshot.
     levels: LevelsSnapshot,
 
@@ -271,6 +272,7 @@ impl Controller {
         let faders = storage.load_faders()?;
         let settings = storage.load_settings()?;
         let buffer_frames = settings::stored_buffer_frames(&storage);
+        let audio_host = settings::stored_audio_host(&storage);
         let decks = decks::Decks::load(&storage)?;
         let broadcast = broadcast::Broadcast::load(&storage, clock.clone())?;
         let mut ctl = Controller {
@@ -285,6 +287,7 @@ impl Controller {
             active: 0,
             master_volume: 1.0,
             buffer_frames,
+            audio_host,
             levels: LevelsSnapshot::default(),
             tracks: HashMap::new(),
             voices: Vec::new(),
@@ -429,6 +432,7 @@ impl Controller {
                 theme_mode: s.theme_mode,
                 midi_device_name: s.midi_device_name.clone(),
                 buffer_frames: self.buffer_frames,
+                audio_host: self.audio_host.clone(),
                 pad_remaining: s.pad_remaining,
                 global_hotkeys: s.global_hotkeys,
             },
@@ -444,6 +448,7 @@ impl Controller {
                     is_selected: selected.map_or(d.is_default, |n| n == d.name),
                 })
                 .collect(),
+            audio_hosts: crate::audio::cpal_sink::available_host_names(),
             midi_devices: self.midi_devices.clone(),
             engine: self.engine_view(),
             http: self.http.clone(),

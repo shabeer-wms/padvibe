@@ -60,6 +60,8 @@ export interface SettingsView {
   bufferFrames: number;
   padRemaining: boolean;
   globalHotkeys: boolean;
+  /** 'default' or a name from audioHosts. */
+  audioHost: string;
 }
 
 export interface AudioDeviceView {
@@ -91,6 +93,7 @@ export interface StateSnapshot {
   settings: SettingsView;
   masterVolume: number;
   audioDevices: AudioDeviceView[];
+  audioHosts: string[];
   midiDevices: MidiDeviceView[];
   engine: EngineView;
   http: PortStatus;

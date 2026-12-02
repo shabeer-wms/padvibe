@@ -14,7 +14,7 @@ use crate::audio::cpal_sink::CpalSinkFactory;
 use crate::audio::engine::{Engine, EngineSettings};
 use crate::audio::sink::SinkFactory;
 use crate::clock::SystemClock;
-use crate::controller::{stored_buffer_frames, Controller};
+use crate::controller::{apply_stored_audio_host, stored_buffer_frames, Controller};
 use crate::events::{Outbox, TauriEmitter, Throttle, LEVELS_EVERY};
 use crate::midi::{MidiPorts, MidirPorts};
 use crate::snapshot::Emitter;
@@ -95,6 +95,7 @@ pub fn boot(
             (Storage::in_memory().map_err(|e| e.to_string())?, None, Some(format!("Cannot open the PadVibe database: {e}")))
         }
     };
+    apply_stored_audio_host(&storage); // before any engine opens a device
     let buffer_frames = stored_buffer_frames(&storage);
     let engine = Engine::start(factory.clone(), EngineSettings { buffer_frames, ..Default::default() }).map_err(|e| e.to_string())?;
     let clock = Arc::new(SystemClock);

@@ -44,6 +44,10 @@ percent-encoding = "=2.3.2"
 keyring = { version = "=3.6.3", features = ["apple-native", "windows-native", "linux-native"] }
 axum = { version = "=0.8.9", default-features = false, features = ["tokio", "http1", "json"] }
 
+[features]
+# Windows release builds only: needs the Steinberg ASIO SDK (cpal's build script downloads it or reads CPAL_ASIO_DIR) and LLVM.
+asio = ["cpal/asio"]
+
 [[test]]
 # Native menus are created on the main thread (macOS): no libtest worker threads.
 name = "menu"

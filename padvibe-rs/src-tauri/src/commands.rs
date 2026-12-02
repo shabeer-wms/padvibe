@@ -331,9 +331,18 @@ pub fn cancel_learn(core: Shared<'_>) -> Res {
 
 // ---- app ----
 
-#[tauri::command(async)]
-pub fn set_setting(core: Shared<'_>, key: String, value: String) -> Res {
-    ctl(&core, |c| c.set_setting(&key, &value))
+#[tauri::command]
+pub async fn set_setting(core: Shared<'_>, key: String, value: String) -> Res {
+    let core = core.inner().clone();
+    blocking(move || {
+        core.with(|c| c.set_setting(&key, &value)).map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        // Device names are per host: reopen the device list on the new one at once.
+        if key == "audioHost" {
+            core.restart_engine()?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// 100 peaks normalized to 0..1, or the readable error.

@@ -77,8 +77,9 @@ const snap: StateSnapshot = {
   settings: {
     selectedAudioDeviceName: 'Scarlett 2i2', remoteEndpointUrl: '', webhookIntervalMs: 1000, gridColumns: 5,
     themeMode: urlTheme === 'light' || urlTheme === 'system' ? urlTheme : 'dark', midiDeviceName: 'RODECaster Pro', bufferFrames: 256,
-    padRemaining: true, globalHotkeys: false,
+    padRemaining: true, globalHotkeys: false, audioHost: 'default',
   },
+  audioHosts: ['WASAPI', 'ASIO'],
   audioDevices: [
     { id: 0, name: 'Scarlett 2i2', channels: 2, isDefault: true, isSelected: true },
     { id: 1, name: 'Scarlett 18i20', channels: 8, isDefault: false, isSelected: false },
@@ -219,7 +220,7 @@ function startLearn(t: { target: 'pad' | 'fader'; id: number }) {
   }, 1200);
 }
 
-const SETTING_KEYS = ['themeMode', 'gridColumns', 'remoteEndpointUrl', 'bufferFrames', 'padRemaining', 'globalHotkeys'];
+const SETTING_KEYS = ['themeMode', 'gridColumns', 'remoteEndpointUrl', 'bufferFrames', 'padRemaining', 'globalHotkeys', 'audioHost'];
 function setSetting(key: string, value: string) {
   if (!SETTING_KEYS.includes(key)) throw new Error(`Unknown setting: ${key}`);
   const s = snap.settings as unknown as Record<string, unknown>;
@@ -351,6 +352,11 @@ const handlers: Record<string, (a: any) => unknown> = {
     if (air.setting(key, value)) return;
     setSetting(key, value);
     if (key === 'bufferFrames') restartEngine();
+    if (key === 'audioHost') {
+      snap.audioDevices.forEach((d) => (d.isSelected = d.isDefault));
+      snap.settings.selectedAudioDeviceName = null;
+      restartEngine();
+    }
   },
   select_audio_device: ({ name }) => {
     snap.audioDevices.forEach((d) => (d.isSelected = d.name === name));

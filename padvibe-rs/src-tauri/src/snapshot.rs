@@ -80,6 +80,8 @@ pub struct SettingsView {
     pub buffer_frames: u32,
     pub pad_remaining: bool,
     pub global_hotkeys: bool,
+    /// "default" or a host name from `audioHosts`.
+    pub audio_host: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -125,6 +127,8 @@ pub struct StateSnapshot {
     pub settings: SettingsView,
     pub master_volume: f64,
     pub audio_devices: Vec<AudioDeviceView>,
+    /// Audio host APIs this build offers (the UI shows a picker when there is more than one).
+    pub audio_hosts: Vec<String>,
     pub midi_devices: Vec<MidiDeviceView>,
     pub engine: EngineView,
     pub http: PortStatus,

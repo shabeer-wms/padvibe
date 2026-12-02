@@ -46,10 +46,12 @@
     "midiDeviceName": null,
     "bufferFrames": 256,
     "padRemaining": true,
-    "globalHotkeys": false
+    "globalHotkeys": false,
+    "audioHost": "default"
   },
   "masterVolume": 1.0,
   "audioDevices": [{ "id": 0, "name": "Null Output", "channels": 2, "isDefault": true, "isSelected": true }],
+  "audioHosts": ["WASAPI"],
   "midiDevices": [{ "name": "Pad", "connected": true }],
   "engine": { "status": "ready", "message": null, "sampleRate": null, "deviceName": "Null Output" },
   "http": { "kind": "running" },

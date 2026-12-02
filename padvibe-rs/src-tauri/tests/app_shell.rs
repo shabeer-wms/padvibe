@@ -65,11 +65,15 @@ fn set_setting_validates_and_persists() {
     assert_eq!(set("bufferFrames", "512"), Ok(()));
     assert_eq!(core.with(|c| c.state_snapshot().settings.buffer_frames).unwrap(), 512);
     assert!(em.notices.lock().unwrap().iter().any(|n| n.contains("Restart engine to apply")));
+    assert_eq!(core.with(|c| c.state_snapshot().settings.audio_host).unwrap(), "default");
+    assert_eq!(set("audioHost", ""), Err(CtlError::InvalidValue));
+    assert_eq!(set("audioHost", "NoSuchHost"), Ok(())); // unknown hosts are kept and fall back to the default at use
     core.shutdown();
 
     let (core, _) = start(dir.path());
     let s = core.with(|c| c.state_snapshot().settings).unwrap();
     assert_eq!((s.grid_columns, s.theme_mode, s.webhook_interval_ms, s.buffer_frames), (10, ThemeMode::Dark, 500, 512));
+    assert_eq!(s.audio_host, "NoSuchHost");
     core.shutdown();
 }
 

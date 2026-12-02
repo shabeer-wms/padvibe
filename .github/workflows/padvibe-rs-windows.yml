@@ -24,9 +24,11 @@ jobs:
         working-directory: padvibe-rs/ui
         run: npm ci
       # Builds the UI (beforeBuildCommand), the release binary and the NSIS + MSI installers.
+      # `--features asio` is forwarded to cargo: cpal's build script downloads the Steinberg ASIO SDK
+      # (or reads CPAL_ASIO_DIR) and uses LLVM/clang, both available on windows-latest. No SDK is committed.
       - name: Build installers
         working-directory: padvibe-rs
-        run: ./ui/node_modules/.bin/tauri build
+        run: ./ui/node_modules/.bin/tauri build --features asio
       - uses: actions/upload-artifact@v4
         with:
           name: PadVibe-windows-x64

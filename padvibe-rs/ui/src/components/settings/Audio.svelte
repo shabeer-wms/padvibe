@@ -7,9 +7,29 @@
 
   const devices = $derived($appState?.audioDevices ?? []);
   const frames = $derived($appState?.settings.bufferFrames ?? 256);
+  const hosts = $derived($appState?.audioHosts ?? []);
+  const host = $derived($appState?.settings.audioHost ?? 'default');
   const rate = $derived($appState?.engine.sampleRate ?? 48000);
   const ms = (n: number) => ((n / rate) * 1000).toFixed(1);
 </script>
+
+{#if hosts.length > 1}
+  <div class="s-group">
+    <div class="s-cap">DRIVER</div>
+    <div class="s-card s-field">
+      <div class="d-chips" role="group" aria-label="Driver">
+        {#each ['default', ...hosts] as h (h)}
+          <button class="d-chip" aria-pressed={host === h} onclick={() => act(setSetting('audioHost', h))}>{h === 'default' ? 'Default' : h}</button>
+        {/each}
+      </div>
+      <div class="d-hint">
+        ASIO gives the lowest latency and exclusive access, but only one ASIO driver can be used at a time, so the live
+        input and the outputs must be the same ASIO device. Changing the driver restarts the audio engine and clears the
+        chosen output.
+      </div>
+    </div>
+  </div>
+{/if}
 
 <div class="s-group">
   <div class="s-cap">
