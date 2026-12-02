@@ -1,13 +1,28 @@
 <script lang="ts">
-  import { stopAll } from '../lib/api';
+  import { nextBank, prevBank, stopAll } from '../lib/api';
   import { act } from '../lib/act';
-  import { transport } from '../lib/stores';
+  import { state as appState, transport } from '../lib/stores';
 
   const urgency = $derived($transport?.urgency ?? 'normal');
+  // Banks as palettes: the neighbours by name; Cmd/Ctrl+[ and ] (native menu) do the same.
+  const active = $derived($appState?.activeBank ?? 0);
+  const prev = $derived($appState?.banks[active - 1]);
+  const next = $derived($appState?.banks[active + 1]);
+  const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
 </script>
 
 <footer>
   <div class="playing"><span class="dot"></span>{$transport?.activeVoices ?? 0} playing</div>
+  <nav class="banks" aria-label="Bank navigation">
+    <button class="bank" disabled={!prev} title="Previous bank ({mod}[)" aria-label="Previous bank{prev ? `: ${prev.name}` : ''}" onclick={() => act(prevBank())}>
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6" /></svg>
+      <span dir="auto">{prev?.name ?? '—'}</span>
+    </button>
+    <button class="bank" disabled={!next} title="Next bank ({mod}])" aria-label="Next bank{next ? `: ${next.name}` : ''}" onclick={() => act(nextBank())}>
+      <span dir="auto">{next?.name ?? '—'}</span>
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
+    </button>
+  </nav>
   <div class="grow"></div>
   <div class="remaining">
     <span class="label">REMAINING</span>
@@ -46,6 +61,44 @@
   }
   .grow {
     flex: 1;
+  }
+  .banks {
+    display: flex;
+    gap: 4px;
+    min-width: 0;
+  }
+  .bank {
+    height: 26px;
+    max-width: 160px;
+    padding: 0 8px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--line2);
+    border-radius: 7px;
+    background: transparent;
+    color: var(--sec);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+    min-width: 0;
+  }
+  .bank span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .bank:hover:not(:disabled) {
+    color: var(--text);
+    border-color: var(--accent);
+  }
+  .bank:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+  .bank:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .remaining {
     display: flex;

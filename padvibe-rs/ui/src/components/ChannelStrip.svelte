@@ -38,7 +38,15 @@
   <div class="row">
     <FaderControl {name} value={volume} {onvolume} onexternal={external} bind:shown />
     {#each meters as m}
-      <LevelMeter channel={m.channel} scale={m.scale} />
+      {#if master}
+        <!-- the master: a segmented stereo meter, L and R labelled -->
+        <div class="meter">
+          <LevelMeter channel={m.channel} scale={m.scale} segmented width={9} height={186} />
+          <span class="ch">{m.channel.toUpperCase()}</span>
+        </div>
+      {:else}
+        <LevelMeter channel={m.channel} scale={m.scale} />
+      {/if}
     {/each}
   </div>
   <div class="pct">{Math.round(shown * 100)}%</div>
@@ -85,6 +93,19 @@
     display: flex;
     gap: 6px;
     height: 200px;
+  }
+  .meter {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+  }
+  .ch {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 600;
+    line-height: 12px;
+    color: var(--sec);
   }
   .pct {
     font-family: var(--font-mono);

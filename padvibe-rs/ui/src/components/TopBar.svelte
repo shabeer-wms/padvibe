@@ -1,5 +1,7 @@
 <script lang="ts">
   import { engineStatus, state as appState } from '../lib/stores';
+  import { paintColor, paintMode } from '../lib/padModes';
+  import { paletteEntries } from '../lib/theme';
   import BankTabs from './BankTabs.svelte';
   import LogoMark from './LogoMark.svelte';
   import AudioMenu from './topbar/AudioMenu.svelte';
@@ -42,6 +44,19 @@
   </div>
   <div class="sep"></div>
   <BankTabs />
+  <div class="paint" role="group" aria-label="Paint mode">
+    <button class="chip icon" class:on={$paintMode} aria-pressed={$paintMode} aria-label="Paint mode" title="Paint mode: click pads to colour them" onclick={() => paintMode.update((v) => !v)}>
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 3l3 3-9.5 9.5-3-3zM8.5 12.5L6 15c-1.5 1.5-1 4-3 5 3 1 6 0 7-2l1.5-2.5" /></svg>
+    </button>
+    {#if $paintMode}
+      <div class="swatches" role="radiogroup" aria-label="Paint colour">
+        <button class="sw default" role="radio" aria-checked={$paintColor === null} aria-label="Default colour" title="Default" onclick={() => paintColor.set(null)}></button>
+        {#each paletteEntries as c (c.hex)}
+          <button class="sw" role="radio" aria-checked={$paintColor === c.argb} aria-label={c.name} title={c.name} style:background={c.hex} onclick={() => paintColor.set(c.argb)}></button>
+        {/each}
+      </div>
+    {/if}
+  </div>
   <div class="grow"></div>
 
   <button class="chip status {ui.cls}" title={demo ? 'No audio engine: sample data only' : (engine?.message ?? ui.text)} aria-haspopup="menu" aria-expanded={pop?.id === 'engine'} onclick={(e) => toggle('engine', e)}>
@@ -76,6 +91,39 @@
 {/if}
 
 <style>
+  .paint {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .chip.on {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .swatches {
+    display: flex;
+    gap: 3px;
+  }
+  .sw {
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border: 2px solid transparent;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .sw.default {
+    background: repeating-linear-gradient(45deg, var(--line2) 0 3px, transparent 3px 6px);
+    border-color: var(--line2);
+  }
+  .sw[aria-checked='true'] {
+    border-color: var(--text);
+  }
+  .sw:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
   header {
     height: 52px;
     flex: none;

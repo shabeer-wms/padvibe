@@ -1,8 +1,10 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import {
-    addFader, assignPadFader, clearPad, restartPad, seekPad, setPadBackground, setPadFilter,
-    setPadLooping, setPadMidi, setPadOutput, setPadShortcut, skipPad, stopPad, updatePadVolume,
+    addFader, assignPadFader, clearPad, detectPadTrim, restartPad, seekPad, setPadBackground,
+    setPadChoke, setPadColor, setPadFades, setPadFilter, setPadFollow, setPadKind, setPadLooping,
+    setPadMidi, setPadOutput, setPadPlayMode, setPadShortcut, setPadTrim, skipPad, stopPad,
+    updatePadVolume,
   } from '../../lib/api';
   import { act } from '../../lib/act';
   import { confirm, prompt } from '../../lib/dialogs';
@@ -12,8 +14,10 @@
   import { formatTime } from '../../lib/format';
   import { throttleFrame } from '../../lib/throttle';
   import { state as appState, transport } from '../../lib/stores';
-  import { padHue } from '../../lib/theme';
-  import type { FilterType } from '../../lib/types';
+  import { DEFAULT_PAD_COLOR, hexToArgb, padColor, paletteEntries } from '../../lib/theme';
+  import { WaveformCache } from '../../lib/waveforms';
+  import type { FilterType, PadKind, PlayMode } from '../../lib/types';
+  import TrimEditor from './TrimEditor.svelte';
   import VolumeSlider from '../VolumeSlider.svelte';
   import MidiLearn from './MidiLearn.svelte';
   import Modal from './Modal.svelte';
@@ -21,11 +25,23 @@
   /** `i` is the pad's index in the active bank. */
   let { i, onclose }: { i: number; onclose: () => void } = $props();
 
-  type Tab = 'playback' | 'triggers' | 'output';
+  type Tab = 'playback' | 'cue' | 'triggers' | 'output';
   const TABS: [Tab, string][] = [
     ['playback', 'Playback'],
+    ['cue', 'Cue'],
     ['triggers', 'Triggers'],
     ['output', 'Output'],
+  ];
+  const MODES: [PlayMode, string, string][] = [
+    ['toggle', 'Toggle', 'A trigger while playing pauses; the next resumes.'],
+    ['restart', 'Restart', 'A trigger while playing starts it again from the start.'],
+    ['stop', 'Stop', 'A trigger while playing stops it (with the fade-out).'],
+    ['ignore', 'Ignore', 'Triggers while playing do nothing.'],
+    ['hold', 'Hold', 'Plays while the key, mouse button or MIDI note is held.'],
+  ];
+  const KINDS: [PadKind, string][] = [
+    ['sample', 'Sample'],
+    ['stopAll', 'Stop all'],
   ];
   const FILTERS: [FilterType, string][] = [
     ['none', 'Off'],
@@ -73,6 +89,46 @@
 
   let freqDraft = $state<number | null>(null);
   const hz = $derived(freqDraft ?? p?.filterFrequency ?? MAX_HZ);
+
+  // ---- cue ----
+  const fadeIn = $derived(p?.fadeInMs ?? 0);
+  const fadeOut = $derived(p?.fadeOutMs ?? 0);
+  function fades(which: 'in' | 'out', raw: string) {
+    const v = Math.min(10000, Math.max(0, Math.round(Number(raw) || 0)));
+    act(which === 'in' ? setPadFades(i, v, fadeOut) : setPadFades(i, fadeIn, v));
+  }
+  const trimPeaks = new WaveformCache();
+  let peaks = $state<number[] | null>(null);
+  const path = $derived(p?.path ?? null);
+  $effect(() => {
+    peaks = null;
+    if (!path) return;
+    let live = true;
+    trimPeaks.get(path).then((v) => live && (peaks = v));
+    return () => {
+      live = false;
+    };
+  });
+  // The snapshot has no file length; the end of the region (or start + duration) is the best guess.
+  const fileLength = $derived(p ? Math.max(p.trimEnd ?? 0, p.trimStart + p.durationSeconds) : 0);
+  let detecting = $state<'start' | 'end' | null>(null);
+  /** The core detects both ends at once; the button that was not asked for puts its value back. */
+  async function detect(which: 'start' | 'end') {
+    if (!p || detecting) return;
+    const before = { start: p.trimStart, end: p.trimEnd };
+    detecting = which;
+    try {
+      const { start: s0, end: e0 } = await detectPadTrim(i);
+      if (which === 'start' && e0 !== before.end) await setPadTrim(i, s0, before.end);
+      if (which === 'end' && s0 !== before.start) await setPadTrim(i, before.start, e0);
+    } catch (e) {
+      act(Promise.reject(e));
+    } finally {
+      detecting = null;
+    }
+  }
+  const explicitColor = $derived(p?.color != null && p.color !== DEFAULT_PAD_COLOR);
+  const fill = $derived(padColor(p?.color ?? null, i));
 
   // ---- triggers ----
   let capturing = $state(false);
@@ -174,8 +230,8 @@
 
 <Modal label="Pad settings" width={560} {onclose}>
   {#if p}
-    <div class="d-head" style:--h={padHue(p.color ?? i)}>
-      <span class="d-dot"></span>
+    <div class="d-head">
+      <span class="d-dot" style:background={fill}></span>
       <div class="grow">
         <div class="d-title" dir="auto">{empty ? 'Empty pad' : p.name}</div>
         <div class="d-sub">
@@ -291,12 +347,93 @@
             <span class="d-val freq">{formatHz(hz)}</span>
           </div>
         </div>
+      {:else if tab === 'cue'}
+        <div class="d-row">
+          <div class="d-label spaced">Pad type</div>
+          <div class="d-seg small" role="group" aria-label="Pad type">
+            {#each KINDS as [kind, label] (kind)}
+              <button aria-pressed={p.kind === kind} onclick={() => p.kind !== kind && act(setPadKind(i, kind))}>{label}</button>
+            {/each}
+          </div>
+          {#if p.kind === 'stopAll'}<div class="d-note">Fades out everything that plays. A Stop all pad has no file.</div>{/if}
+        </div>
+
+        {#if p.kind === 'sample'}
+          <div class="d-row">
+            <div class="d-label spaced">Play mode</div>
+            <div class="d-seg small" role="group" aria-label="Play mode">
+              {#each MODES as [mode, label] (mode)}
+                <button aria-pressed={p.playMode === mode} onclick={() => act(setPadPlayMode(i, mode))}>{label}</button>
+              {/each}
+            </div>
+            <div class="d-hint">{MODES.find((m) => m[0] === p.playMode)?.[2]} Shift + click always restarts.</div>
+          </div>
+
+          <div class="d-row pair">
+            <label class="field">
+              <span class="d-label">Fade in</span>
+              <input class="d-input num" type="number" min="0" max="10000" step="10" aria-label="Fade in (ms)" value={fadeIn} onchange={(e) => fades('in', e.currentTarget.value)} />
+              <span class="d-val">ms</span>
+            </label>
+            <label class="field">
+              <span class="d-label">Fade out</span>
+              <input class="d-input num" type="number" min="0" max="10000" step="10" aria-label="Fade out (ms)" value={fadeOut} onchange={(e) => fades('out', e.currentTarget.value)} />
+              <span class="d-val">ms</span>
+            </label>
+          </div>
+
+          <div class="d-row">
+            <div class="d-label spaced">Choke group</div>
+            <div class="d-seg small" role="group" aria-label="Choke group">
+              <button aria-pressed={p.chokeGroup == null} onclick={() => act(setPadChoke(i, null))}>None</button>
+              {#each [1, 2, 3, 4, 5, 6, 7, 8] as g (g)}
+                <button aria-pressed={p.chokeGroup === g} onclick={() => act(setPadChoke(i, g))}>{g}</button>
+              {/each}
+            </div>
+            <div class="d-hint">Starting this pad fades out the other playing pads of its group.</div>
+          </div>
+
+          {@render toggle('Follow next', 'When it ends by itself, the next pad in the bank starts', p.followNext, (v) =>
+            act(setPadFollow(i, v)),
+          )}
+
+          {#if !empty}
+            <div class="d-row">
+              <div class="d-between">
+                <span class="d-label">Trim</span>
+                <span class="d-actions">
+                  <button class="d-btn small" disabled={!!detecting} onclick={() => detect('start')}>{detecting === 'start' ? 'Detecting…' : 'Detect start'}</button>
+                  <button class="d-btn small" disabled={!!detecting} onclick={() => detect('end')}>{detecting === 'end' ? 'Detecting…' : 'Detect end'}</button>
+                </span>
+              </div>
+              <TrimEditor
+                {peaks}
+                length={fileLength}
+                start={p.trimStart}
+                end={p.trimEnd}
+                color={fill}
+                onchange={(s0, e0) => act(setPadTrim(i, s0, e0))}
+              />
+            </div>
+          {/if}
+        {/if}
+
+        <div class="d-row">
+          <div class="d-label spaced">Colour</div>
+          <div class="d-chips colours" role="group" aria-label="Pad colour">
+            <button class="d-chip dim" aria-pressed={!explicitColor} onclick={() => act(setPadColor(i, null))}>Default</button>
+            {#each paletteEntries as c (c.hex)}
+              <button class="swatch" title={c.name} aria-label={c.name} aria-pressed={explicitColor && fill === c.hex} style:background={c.hex} onclick={() => act(setPadColor(i, c.argb))}></button>
+            {/each}
+            <input class="picker" type="color" aria-label="Custom colour" value={fill} onchange={(e) => act(setPadColor(i, hexToArgb(e.currentTarget.value)))} />
+          </div>
+        </div>
       {:else if tab === 'triggers'}
         <div class="d-row">
           <div class="line">
             <div class="grow">
               <div class="d-label">Keyboard shortcut</div>
-              <div class="d-hint">Plays or pauses this pad. Shift + key stops it.</div>
+              <div class="d-hint">Triggers this pad (see Cue → Play mode). Shift + key restarts it.</div>
             </div>
             <div class="d-actions">
               <span class="d-key" class:dim={!p.keyboardShortcut && !capturing} class:live={capturing}>{capturing ? '…' : p.keyboardShortcut ? p.keyboardShortcut.toUpperCase() : 'None'}</span>
@@ -411,6 +548,49 @@
   .filter .d-range {
     flex: 1;
     min-width: 60px;
+  }
+  .pair {
+    display: flex;
+    gap: 16px;
+  }
+  .field {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .num {
+    width: 90px;
+    height: 30px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+  .colours {
+    align-items: center;
+  }
+  .swatch {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 2px solid transparent;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .swatch[aria-pressed='true'] {
+    border-color: var(--text);
+  }
+  .swatch:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .picker {
+    width: 30px;
+    height: 24px;
+    padding: 0;
+    border: 1px solid var(--line2);
+    border-radius: 6px;
+    background: transparent;
+    cursor: pointer;
   }
   .freq {
     width: 64px;

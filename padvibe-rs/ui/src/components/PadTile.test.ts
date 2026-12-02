@@ -30,8 +30,9 @@ describe('PadTile', () => {
   it('tile_renders_empty_stopped_starting_playing_states', () => {
     let t = tile(emptyPad());
     expect(t.classList.contains('empty')).toBe(true);
-    expect(t.textContent).toContain('Assign sample');
-    expect(q('.hit')!.getAttribute('aria-label')).toMatch(/assign/i);
+    expect(t.textContent).toContain('Add audio');
+    expect(t.textContent).toContain('Empty');
+    expect(q('.hit')!.getAttribute('aria-label')).toBe('Add audio to pad 4');
     unmount(comp!);
 
     t = tile(pad());
@@ -325,7 +326,7 @@ describe('PadTile', () => {
     expect(q('.hit')!.getAttribute('title')).toBe('0:00 of 1:30');
     unmount(comp!);
     tile(emptyPad());
-    expect(q('.hit')!.hasAttribute('title')).toBe(false);
+    expect(q('.hit')!.getAttribute('title')).toBe('Add audio');
   });
 
   // ---- context menu quick options ----------------------------------------------------------------
@@ -349,7 +350,7 @@ describe('PadTile', () => {
     expect(menuLayout()).toEqual([
       'Play', 'Restart', 'Stop', '---',
       'Loop', 'Background pad', 'Volume', 'Mixer fader', '---',
-      'Replace file', 'Rename', 'Pad settings…', '---',
+      'Replace file', 'Rename', 'Pad settings…', 'Colour', '---',
       'Remove pad', 'Clear pad',
     ]);
     expect(row('Play').querySelector('.hint')!.textContent).toBe('W');
@@ -368,7 +369,7 @@ describe('PadTile', () => {
   it('menu_for_an_empty_pad_has_only_assign_rename_settings_and_remove', () => {
     tile(emptyPad());
     openMenu();
-    expect(menuLayout()).toEqual(['Assign file', 'Rename', 'Pad settings…', '---', 'Remove pad']);
+    expect(menuLayout()).toEqual(['Add audio', 'Rename', 'Pad settings…', 'Colour', '---', 'Remove pad']);
     expect((row('Rename') as HTMLButtonElement).disabled).toBe(true);
   });
 

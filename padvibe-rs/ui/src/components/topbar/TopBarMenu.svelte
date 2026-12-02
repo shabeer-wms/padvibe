@@ -40,6 +40,9 @@
   }
 
   $effect(() => {
+    // never past the bottom of the window (top-bar popovers open below their button): the rest
+    // scrolls inside. Set once, before measuring, so the ResizeObserver below never loops on it.
+    el.style.maxHeight = `${Math.max(120, window.innerHeight - anchor.getBoundingClientRect().bottom - 8)}px`;
     place();
     (el.querySelector<HTMLElement>('[aria-checked=true]') ?? focusables()[0])?.focus();
     // the content changes size when a device list refreshes
@@ -47,7 +50,7 @@
     ro.observe(el);
     const outside = (e: PointerEvent) => {
       const t = e.target as Node;
-      if (el.contains(t) || anchor.contains(t)) return;
+      if (t instanceof Node && (el.contains(t) || anchor.contains(t))) return;
       onclose();
       // Like the context menu: the click that ends a primary press must not reach what is underneath
       // (a pad). Another popover button is the exception: it opens its own menu. Right-clicks,
@@ -60,7 +63,7 @@
         window.addEventListener(n, () => armed.abort(), opts);
     };
     const scroll = (e: Event) => {
-      if (!el.contains(e.target as Node)) onclose();
+      if (!(e.target instanceof Node && el.contains(e.target))) onclose();
     };
     window.addEventListener('pointerdown', outside, true);
     window.addEventListener('scroll', scroll, true);
@@ -110,10 +113,14 @@
     left: 0;
     top: 0;
     z-index: 100;
-    min-width: 248px;
+    box-sizing: border-box;
+    min-width: min(248px, calc(100vw - 8px));
     max-width: min(320px, calc(100vw - 8px));
     max-height: calc(100vh - 8px);
+    overflow-x: hidden;
     overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line2) transparent;
     padding: 4px;
     display: flex;
     flex-direction: column;
@@ -121,5 +128,16 @@
     border: 1px solid var(--line2);
     border-radius: var(--r-btn);
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  }
+  .pop > :global(*) {
+    min-width: 0;
+    box-sizing: border-box;
+  }
+  .pop::-webkit-scrollbar {
+    width: 6px;
+  }
+  .pop::-webkit-scrollbar-thumb {
+    border-radius: 3px;
+    background: var(--line2);
   }
 </style>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { handleKey, keyOf, isComposing, isTypingTarget } from './keyboard';
+import { handleKey, handleKeyUp, keyOf, isComposing, isTypingTarget } from './keyboard';
 import type { PadView } from './types';
 
 const pad = (keyboardShortcut: string | null, state: PadView['state'] = 'stopped'): PadView => ({
@@ -19,10 +19,10 @@ describe('keyboard', () => {
     expect(handleKey(key('w'), { editing: false, pads })).toEqual({ type: 'play', i: 1 });
     expect(handleKey(key('W'), { editing: false, pads })).toEqual({ type: 'play', i: 1 });
   });
-  it('shift_key_stops', () => {
-    expect(handleKey(key('Q', { shiftKey: true, code: 'KeyQ' }), { editing: false, pads })).toEqual({ type: 'stop', i: 0 });
+  it('shift_key_restarts', () => {
+    expect(handleKey(key('Q', { shiftKey: true, code: 'KeyQ' }), { editing: false, pads })).toEqual({ type: 'restart', i: 0 });
     const digits = [pad('1')];
-    expect(handleKey(key('!', { shiftKey: true, code: 'Digit1' }), { editing: false, pads: digits })).toEqual({ type: 'stop', i: 0 });
+    expect(handleKey(key('!', { shiftKey: true, code: 'Digit1' }), { editing: false, pads: digits })).toEqual({ type: 'restart', i: 0 });
   });
   it('keys_ignored_while_editing_a_name', () => {
     expect(handleKey(key(' '), { editing: true, pads })).toBeNull();
@@ -47,7 +47,7 @@ describe('keyboard', () => {
   it('matches_non_latin_labels', () => {
     const ru = [pad('Ф'), pad('م')];
     expect(handleKey(key('ф', { code: 'KeyA' }), { editing: false, pads: ru })).toEqual({ type: 'play', i: 0 });
-    expect(handleKey(key('Ф', { code: 'KeyA', shiftKey: true }), { editing: false, pads: ru })).toEqual({ type: 'stop', i: 0 });
+    expect(handleKey(key('Ф', { code: 'KeyA', shiftKey: true }), { editing: false, pads: ru })).toEqual({ type: 'restart', i: 0 });
     expect(handleKey(key('م', { code: 'KeyJ' }), { editing: false, pads: ru })).toEqual({ type: 'play', i: 1 });
   });
   it('shift_digit_and_dead_keys_fall_back_to_the_code', () => {
@@ -112,7 +112,7 @@ describe('keyboard', () => {
 
     it('pad keys and Shift+key still work from a control', () => {
       expect(fire('<button>x</button>', { key: 'w', code: 'KeyW' })).toEqual({ type: 'play', i: 1 });
-      expect(fire('<button>x</button>', { key: 'Q', code: 'KeyQ', shiftKey: true })).toEqual({ type: 'stop', i: 0 });
+      expect(fire('<button>x</button>', { key: 'Q', code: 'KeyQ', shiftKey: true })).toEqual({ type: 'restart', i: 0 });
     });
 
     it('Space still stops everything from the page, a non-control and a slider (it does nothing there)', () => {
@@ -122,6 +122,23 @@ describe('keyboard', () => {
 
     it('a pad tile button opts out: Space there is stop-all, as ever', () => {
       expect(fire('<button data-space-stops>x</button>', { key: ' ' })).toEqual({ type: 'stopAll' });
+    });
+  });
+  describe('pad features', () => {
+    it('escape_is_panic', () => {
+      expect(handleKey(key('Escape'), { editing: false, pads })).toEqual({ type: 'panic' });
+      expect(handleKey(key('Escape'), { editing: true, pads })).toBeNull();
+    });
+    it('cmd_brackets_are_left_to_the_native_menu', () => {
+      expect(handleKey(key('[', { code: 'BracketLeft', metaKey: true }), { editing: false, pads })).toBeNull();
+      expect(handleKey(key(']', { code: 'BracketRight', ctrlKey: true }), { editing: false, pads })).toBeNull();
+    });
+    it('keyup_releases_only_hold_pads', () => {
+      const up = (k: string) => new KeyboardEvent('keyup', { key: k });
+      const hold = [{ ...pad('Q'), playMode: 'hold' as const }, pad('W')];
+      expect(handleKeyUp(up('q'), { editing: false, pads: hold })).toBe(0);
+      expect(handleKeyUp(up('w'), { editing: false, pads: hold })).toBeNull();
+      expect(handleKeyUp(up('q'), { editing: true, pads: hold })).toBeNull();
     });
   });
 });

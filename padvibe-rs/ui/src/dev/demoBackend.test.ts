@@ -148,3 +148,76 @@ describe('demo backend devices (top-bar popovers)', () => {
     expect([s.masterVolume, s.settings.themeMode, s.settings.gridColumns]).toEqual([0.25, 'light', 8]);
   });
 });
+
+describe('demo backend pad features', () => {
+  const idx = async (name: string) => (await pads()).findIndex((p) => p.name === name);
+  const at = async (name: string) => (await pads())[await idx(name)];
+
+  it('play_modes_restart_stop_ignore_and_hold_release', async () => {
+    const i = await idx('Crowd Cheer');
+    await invoke('set_pad_play_mode', { i, mode: 'stop' });
+    await invoke('play_pad', { i });
+    await vi.advanceTimersByTimeAsync(200);
+    expect((await at('Crowd Cheer')).state).toBe('playing');
+    await invoke('play_pad', { i });
+    expect((await at('Crowd Cheer')).state).toBe('stopped');
+    await invoke('set_pad_play_mode', { i, mode: 'hold' });
+    await invoke('play_pad', { i });
+    await invoke('play_pad', { i }); // a repeat while starting does nothing
+    await invoke('trigger_release', { i });
+    expect((await at('Crowd Cheer')).state).toBe('stopped');
+    await expect(invoke('set_pad_play_mode', { i, mode: 'loud' })).rejects.toThrow();
+  });
+
+  it('panic_stop_and_stop_all_pads_stop_everything', async () => {
+    const i = await idx('Bell');
+    await invoke('play_pad', { i });
+    await vi.advanceTimersByTimeAsync(200);
+    await invoke('panic_stop');
+    expect((await pads()).some((p) => p.state === 'playing' && !p.isBackground)).toBe(false);
+    const s = await idx('Stop all');
+    expect((await pads())[s]).toMatchObject({ kind: 'stopAll', state: 'empty' });
+    await expect(invoke('assign_file', { i: s, path: '/x.wav' })).rejects.toThrow(/Stop all/);
+  });
+
+  it('move_pad_moves_swaps_and_copies', async () => {
+    const before = await pads();
+    const from = before.findIndex((p) => p.name === 'Typing');
+    const empty = before.findIndex((p) => p.state === 'empty' && p.kind === 'sample' && !p.isBackground);
+    await invoke('move_pad', { from, to: empty, mode: 'move' });
+    let after = await pads();
+    expect(after[empty].name).toBe('Typing');
+    expect(after[from]).toMatchObject({ state: 'empty', name: `Pad ${from + 1}` });
+    await invoke('move_pad', { from: empty, to: from, mode: 'swap' });
+    await invoke('move_pad', { from, to: empty, mode: 'copy' });
+    after = await pads();
+    expect(after[empty]).toMatchObject({ name: 'Typing', keyboardShortcut: null });
+    expect(after[from].name).toBe('Typing');
+  });
+
+  it('setters_validate_and_detect_trim_returns_the_region', async () => {
+    const i = await idx('Laugh Track');
+    await invoke('set_pad_fades', { i, fadeInMs: -5, fadeOutMs: 20000 });
+    expect(await at('Laugh Track')).toMatchObject({ fadeInMs: 0, fadeOutMs: 10000 });
+    await expect(invoke('set_pad_choke', { i, group: 9 })).rejects.toThrow();
+    await invoke('set_pad_choke', { i, group: 2 });
+    await invoke('set_pad_follow', { i, on: true });
+    await invoke('set_pad_color', { i, color: 0xff3366cc });
+    expect(await at('Laugh Track')).toMatchObject({ chokeGroup: 2, followNext: true, color: 0xff3366cc });
+    const r = await invoke<{ start: number; end: number }>('detect_pad_trim', { i });
+    expect(r.start).toBeGreaterThan(0);
+    expect(await at('Laugh Track')).toMatchObject({ trimStart: r.start, trimEnd: r.end });
+    await expect(invoke('set_pad_trim', { i, start: 5, end: 5.01 })).rejects.toThrow();
+    await invoke('set_setting', { key: 'padRemaining', value: 'false' });
+    expect((await invoke<StateSnapshot>('get_state')).settings.padRemaining).toBe(false);
+  });
+
+  it('next_and_prev_bank_clamp', async () => {
+    const s0 = await invoke<StateSnapshot>('get_state');
+    await invoke('switch_tab', { i: 0 });
+    expect(await invoke('prev_bank')).toBe(false);
+    expect(await invoke('next_bank')).toBe(true);
+    expect((await invoke<StateSnapshot>('get_state')).activeBank).toBe(1);
+    await invoke('switch_tab', { i: s0.activeBank });
+  });
+});

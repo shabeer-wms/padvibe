@@ -1,7 +1,7 @@
 // One typed wrapper per Tauri command. Arguments are camelCase (Tauri maps them
 // to the snake_case Rust parameters). `i` is a pad index in the active bank.
 import { invoke } from '@tauri-apps/api/core';
-import type { FilterType, LearnTarget, StateSnapshot } from './types';
+import type { FilterType, LearnTarget, PadKind, PlayMode, StateSnapshot } from './types';
 
 export const getState = () => invoke<StateSnapshot>('get_state');
 
@@ -20,7 +20,36 @@ export const addPad = (background: boolean) => invoke<void>('add_pad', { backgro
 /** Rejects for the last remaining pad of the bank. Deletes the sample from the library if no other pad uses it. */
 export const removePad = (i: number) => invoke<void>('remove_pad', { i });
 
+/** Esc: the first press fades every voice out over 800 ms, a second within 2 s stops at once. */
+export const panicStop = () => invoke<void>('panic_stop');
+/** Key-up / pointer-up of a pad: stops a `hold` pad, a no-op for every other mode. */
+export const triggerRelease = (i: number) => invoke<void>('trigger_release', { i });
+/**
+ * Shift+click / Shift+key: restart the pad from its trim start whatever its play mode.
+ * STUB: the shell does not expose this command yet (controller: `restart_pad_forced`).
+ */
+export const triggerPadRestart = (i: number) => invoke<void>('trigger_pad_restart', { i });
+/** Within the active bank; `move` into an occupied pad swaps. */
+export const movePad = (from: number, to: number, mode: 'move' | 'swap' | 'copy') =>
+  invoke<void>('move_pad', { from, to, mode });
+
 // Pad settings
+export const setPadPlayMode = (i: number, mode: PlayMode) => invoke<void>('set_pad_play_mode', { i, mode });
+/** Both 0..10000 ms. */
+export const setPadFades = (i: number, fadeInMs: number, fadeOutMs: number) =>
+  invoke<void>('set_pad_fades', { i, fadeInMs, fadeOutMs });
+/** `group` 1..8, null for none. */
+export const setPadChoke = (i: number, group: number | null) => invoke<void>('set_pad_choke', { i, group });
+export const setPadKind = (i: number, kind: PadKind) => invoke<void>('set_pad_kind', { i, kind });
+/** Absolute file seconds; `end` null plays to the end of the file. */
+export const setPadTrim = (i: number, start: number, end: number | null) =>
+  invoke<void>('set_pad_trim', { i, start, end });
+/** Analyzes the file (up to 10 s) and stores and returns the detected region (absolute seconds). */
+export const detectPadTrim = (i: number) =>
+  invoke<{ start: number; end: number | null }>('detect_pad_trim', { i });
+export const setPadFollow = (i: number, on: boolean) => invoke<void>('set_pad_follow', { i, on });
+/** ARGB (0xAARRGGBB); null stores the default colour. */
+export const setPadColor = (i: number, color: number | null) => invoke<void>('set_pad_color', { i, color });
 export const setPadLooping = (i: number, on: boolean) => invoke<void>('set_pad_looping', { i, on });
 export const setPadBackground = (i: number, on: boolean) =>
   invoke<void>('set_pad_background', { i, on });
@@ -59,6 +88,9 @@ export const addBank = (name: string) => invoke<void>('add_bank', { name });
 export const renameBank = (i: number, name: string) => invoke<void>('rename_bank', { i, name });
 /** Rejects for the last remaining bank. */
 export const deleteBank = (i: number) => invoke<void>('delete_bank', { i });
+/** Resolve false at the last / first bank (no wrap). */
+export const nextBank = () => invoke<boolean>('next_bank');
+export const prevBank = () => invoke<boolean>('prev_bank');
 
 // Devices and MIDI
 export const selectAudioDevice = (name: string | null) =>

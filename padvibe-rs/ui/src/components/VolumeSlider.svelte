@@ -83,6 +83,7 @@
     min-width: 88px;
   }
   .vs {
+    container-type: inline-size;
     position: absolute;
     inset: 0;
     cursor: pointer;
@@ -117,14 +118,15 @@
     transform-origin: left;
     transform: scaleX(var(--v));
   }
-  /* as wide as the travel (width - t): moving it by v * 100 % of itself puts the thumb at v of the travel */
+  /* a zero-width anchor moved by v of the travel (width - t, in container units): no box ever reaches
+     past the slider, so a narrow parent (a menu row) never gets a horizontal scrollbar */
   .travel {
     position: absolute;
     left: 0;
-    right: var(--t);
+    width: 0;
     top: 0;
     bottom: 0;
-    transform: translateX(calc(var(--v) * 100%));
+    transform: translateX(calc(var(--v) * (100cqw - var(--t))));
   }
   .fill.anim,
   .travel.anim {

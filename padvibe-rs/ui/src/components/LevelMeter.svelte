@@ -8,7 +8,15 @@
     scale = 1,
     height = 200,
     width = 6,
-  }: { channel?: 'l' | 'r' | 'max'; scale?: number; height?: number; width?: number } = $props();
+    segmented = false,
+  }: {
+    channel?: 'l' | 'r' | 'max';
+    scale?: number;
+    height?: number;
+    width?: number;
+    /** LED-style: 3 px segments with 1 px gaps (the master's stereo meter). */
+    segmented?: boolean;
+  } = $props();
 
   let canvas: HTMLCanvasElement;
   const ballistics = new MeterBallistics();
@@ -34,6 +42,12 @@
     ctx.fillRect(0, 0, width, height);
     ctx.fillStyle = cssVar(canvas, '--meter-off');
     ctx.fillRect(0, 0, width, mask);
+    if (segmented) {
+      // the gaps are cut out of whatever was drawn, so lit and unlit segments both show
+      ctx.globalCompositeOperation = 'destination-out';
+      for (let y = height - 4; y > 0; y -= 4) ctx.fillRect(0, y, width, 1);
+      ctx.globalCompositeOperation = 'source-over';
+    }
     if (hold >= 0) {
       ctx.fillStyle = cssVar(canvas, '--text');
       ctx.fillRect(0, Math.min(hold, height - 2), width, 2);
@@ -69,7 +83,7 @@
   });
 </script>
 
-<canvas bind:this={canvas} style:width="{width}px" style:height="{height}px" aria-hidden="true"></canvas>
+<canvas data-channel={channel} class:segmented bind:this={canvas} style:width="{width}px" style:height="{height}px" aria-hidden="true"></canvas>
 
 <style>
   canvas {

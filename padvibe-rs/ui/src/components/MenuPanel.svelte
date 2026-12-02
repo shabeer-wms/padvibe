@@ -151,6 +151,7 @@
             {/if}
           </span>
         {/if}
+        {#if item.swatch}<span class="swatch" style:background={item.swatch}></span>{/if}
         <span class="lbl" dir="auto">{item.label}</span>
         {#if item.hint}<span class="hint">{item.hint}</span>{/if}
       </button>
@@ -175,6 +176,12 @@
     border: 1px solid var(--line2);
     border-radius: var(--r-btn);
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  }
+  .swatch {
+    width: 12px;
+    height: 12px;
+    flex: none;
+    border-radius: 3px;
   }
   .menu.sub {
     z-index: 101;

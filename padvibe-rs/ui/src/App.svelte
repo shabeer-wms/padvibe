@@ -6,11 +6,14 @@
   import Splash from './components/Splash.svelte';
   import Toasts from './components/Toasts.svelte';
   import TopBar from './components/TopBar.svelte';
-  import { playPad, stopAll, stopPad } from './lib/api';
+  import { listen } from '@tauri-apps/api/event';
+  import {
+    addPad, assignFile, panicStop, playPad, stopAll, triggerPadRestart, triggerRelease,
+  } from './lib/api';
   import { act } from './lib/act';
-  import { dialog, dialogHost } from './lib/dialogs';
-  import { handleKey, isTypingTarget } from './lib/keyboard';
-  import { state as appState } from './lib/stores';
+  import { dialog, dialogHost, pickAudioFile } from './lib/dialogs';
+  import { handleKey, handleKeyUp, isTypingTarget } from './lib/keyboard';
+  import { pushNotice, state as appState } from './lib/stores';
 
   let mixerOpen = $state(false);
 
@@ -22,24 +25,58 @@
   });
   const splash = $derived(!!$appState?.startupError || !booted);
 
+  const isEditing = (e: KeyboardEvent) =>
+    isTypingTarget(e.target as HTMLElement | null) || (dialogHost.mounted && $dialog !== null);
+  const bankPads = () => $appState?.banks[$appState.activeBank]?.pads ?? [];
+
+  /** "Import audio…" from the app menu: into the first empty foreground pad, else a new pad. */
+  async function importAudio() {
+    try {
+      const path = await pickAudioFile();
+      if (!path) return;
+      const pads = bankPads();
+      const free = pads.findIndex((p) => p.state === 'empty' && !p.isBackground && p.kind !== 'stopAll');
+      act(free >= 0 ? assignFile(free, path) : addPad(false).then(() => assignFile(pads.length, path)));
+    } catch (e) {
+      pushNotice(String((e as Error)?.message ?? e));
+    }
+  }
+
+  // The native app menu sends these ids; the shell handles its other items (timer, banks, help).
+  const MENU: Record<string, () => void> = {
+    add_pad: () => act(addPad(false)),
+    add_background_pad: () => act(addPad(true)),
+    import_audio: importAudio,
+    toggle_mixer: () => (mixerOpen = !mixerOpen),
+  };
+  $effect(() => {
+    const un = listen<string>('menu', (e) => !splash && MENU[e.payload]?.());
+    return () => void un.then((f) => f());
+  });
+
+  function onkeyup(e: KeyboardEvent) {
+    if (splash) return;
+    const i = handleKeyUp(e, { editing: isEditing(e), pads: bankPads() });
+    if (i !== null) act(triggerRelease(i));
+  }
+
   function onkeydown(e: KeyboardEvent) {
     if (splash) return; // start-up and fatal-error screens are blocking: no pad keys or Space
-    const t = e.target as HTMLElement | null;
-    const editing = isTypingTarget(t) || (dialogHost.mounted && $dialog !== null);
+    const editing = isEditing(e);
     if (e.key === 'Escape' && mixerOpen && !editing) {
       mixerOpen = false; // the drawer only exists below 900 px; above it the flag is inert
       return;
     }
-    const pads = $appState?.banks[$appState.activeBank]?.pads ?? [];
-    const a = handleKey(e, { editing, pads });
+    const a = handleKey(e, { editing, pads: bankPads() });
     if (!a) return;
     e.preventDefault();
     if (a.type === 'stopAll') act(stopAll());
-    else act((a.type === 'play' ? playPad : stopPad)(a.i));
+    else if (a.type === 'panic') act(panicStop());
+    else act((a.type === 'play' ? playPad : triggerPadRestart)(a.i));
   }
 </script>
 
-<svelte:window {onkeydown} />
+<svelte:window {onkeydown} {onkeyup} />
 
 <div class="app">
   {#if splash}

@@ -117,7 +117,7 @@ describe('PadSettings', () => {
     for (const part of ['Applause', 'applause_01.mp3', '1:30', 'Pad 1', 'Main']) expect(head).toContain(part);
     expect(q('.d-title')!.getAttribute('dir')).toBe('auto');
     expect(top().textContent).toContain('Linked to the Music fader');
-    expect(qa('[role=tab]').map((e) => e.textContent?.trim())).toEqual(['Playback', 'Triggers', 'Output']);
+    expect(qa('[role=tab]').map((e) => e.textContent?.trim())).toEqual(['Playback', 'Cue', 'Triggers', 'Output']);
 
     const vol = q<HTMLElement>('[role=slider][aria-label="Applause volume"]')!;
     expect(vol.closest('.vs')).toBe(vol); // the shared VolumeSlider

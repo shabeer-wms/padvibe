@@ -10,6 +10,8 @@
     radio?: boolean;
     /** Right-aligned mono text, e.g. a shortcut key. */
     hint?: string;
+    /** A colour square before the label (the pad Colour submenu). */
+    swatch?: string;
   }
   /** A volume slider: `value` is a fader position 0..1, `onchange` fires at most once a frame and once at the end; the menu stays open. */
   export interface SliderRow {

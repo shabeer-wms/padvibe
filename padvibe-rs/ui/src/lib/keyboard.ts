@@ -2,8 +2,9 @@ import type { PadView } from './types';
 
 export type KeyAction =
   | { type: 'play'; i: number }
-  | { type: 'stop'; i: number }
-  | { type: 'stopAll' };
+  | { type: 'restart'; i: number }
+  | { type: 'stopAll' }
+  | { type: 'panic' };
 
 /**
  * The pad-shortcut label for a key press: the character the layout produces, uppercased
@@ -40,20 +41,34 @@ export const isActivatableTarget = (t: EventTarget | null) => {
 
 /**
  * Map a key press to a transport action for the current bank's pads.
- * Space stops all, a pad's key plays or pauses it, Shift+key stops it. Space and Enter on a focused
- * control are that control's (pad keys and Shift+key still work from anywhere outside text entry).
+ * Space stops all, Esc is the panic stop (Cmd/Ctrl+[ and ] belong to the native menu), a pad's key triggers it (its play mode decides what that does) and Shift+key restarts it.
+ * Space and Enter on a focused control are that control's (pad keys, Shift+key and Esc still work
+ * from anywhere outside text entry).
  */
 export function handleKey(
   e: KeyboardEvent,
   ctx: { editing: boolean; pads: PadView[] },
 ): KeyAction | null {
   if (ctx.editing || isComposing(e) || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return null;
+  if (e.key === 'Escape') return { type: 'panic' };
   if (e.key === ' ') return isActivatableTarget(e.target) ? null : { type: 'stopAll' };
   if (e.key === 'Enter' && isActivatableTarget(e.target)) return null;
-  const k = keyOf(e);
-  const i = ctx.pads.findIndex(
-    (p) => p.state !== 'empty' && p.keyboardShortcut?.toUpperCase() === k,
-  );
+  const i = padForKey(e, ctx.pads);
   if (i < 0) return null;
-  return { type: e.shiftKey ? 'stop' : 'play', i };
+  return { type: e.shiftKey ? 'restart' : 'play', i };
+}
+
+const padForKey = (e: KeyboardEvent, pads: PadView[]) => {
+  const k = keyOf(e);
+  // a stopAll pad has no file (the core reports it empty) but its key works
+  return pads.findIndex(
+    (p) => (p.state !== 'empty' || p.kind === 'stopAll') && p.keyboardShortcut?.toUpperCase() === k,
+  );
+};
+
+/** Key-up of a `hold` pad's key: release it. Other pads ignore key-up (no IPC). */
+export function handleKeyUp(e: KeyboardEvent, ctx: { editing: boolean; pads: PadView[] }): number | null {
+  if (ctx.editing || isComposing(e)) return null;
+  const i = padForKey(e, ctx.pads);
+  return i >= 0 && ctx.pads[i].playMode === 'hold' ? i : null;
 }

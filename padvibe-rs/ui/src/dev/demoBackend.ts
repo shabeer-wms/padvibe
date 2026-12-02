@@ -15,6 +15,10 @@ import { mockIPC } from '@tauri-apps/api/mocks';
 import { formatRemaining } from '../lib/format';
 import type { BankView, PadView, StateSnapshot, TransportSnapshot } from '../lib/types';
 
+// Pad colours: most demo pads keep the default (the UI gives each slot a stable palette hue),
+// a few carry an explicit ARGB colour like the core stores.
+const ARGB = (hex: number) => 0xff000000 + hex;
+
 const dur = (s: string) => s.split(':').reduce((a, n) => a * 60 + Number(n), 0);
 const KEYS = 'QWERTYUIOPASD';
 
@@ -29,12 +33,12 @@ const mk = (name: string, ext: string, d: string, over: Partial<PadView>): PadVi
 function pads(names: string[], files: string[], durs: string[], bgNames: string[], bgDurs: string[]): PadView[] {
   const fg = Array.from({ length: 15 }, (_, i) =>
     mk(names[i] ?? '', files[i] ?? 'wav', durs[i] ?? '', {
-      color: i, keyboardShortcut: names[i] ? (KEYS[i] ?? null) : null,
+      color: i === 0 ? ARGB(0xb8352a) : null, keyboardShortcut: names[i] ? (KEYS[i] ?? null) : null,
       isLooping: i === 8, faderId: i % 3 === 0 ? 'f1' : i % 3 === 1 ? 'f2' : 'f3',
     }),
   );
   const bg = bgNames.map((n, i) =>
-    mk(n, 'mp3', bgDurs[i], { color: 15 + i, isBackground: true, isLooping: i % 2 === 0 || i === 1, faderId: 'f1' }),
+    mk(n, 'mp3', bgDurs[i], { color: null, isBackground: true, isLooping: i % 2 === 0 || i === 1, faderId: 'f1' }),
   );
   return [...fg, ...bg];
 }
@@ -83,6 +87,11 @@ if (urlSplash === '1') snap.engine = { status: 'starting', message: 'Opening Sca
 if (urlSplash === 'error') snap.engine = { status: 'error', message: 'No audio device found', sampleRate: null, deviceName: null };
 const cur = () => snap.banks[snap.activeBank].pads;
 const play = (p: PadView, pos: number) => Object.assign(p, { state: 'playing', positionSeconds: pos });
+// Pad features on Main: Rimshot holds, Airhorn restarts, a Stop all pad on F, Sting/Rimshot choke.
+Object.assign(banks[0].pads[4], { playMode: 'hold', chokeGroup: 1 });
+Object.assign(banks[0].pads[5], { playMode: 'restart', fadeOutMs: 400 });
+Object.assign(banks[0].pads[3], { chokeGroup: 1, followNext: true });
+Object.assign(banks[0].pads[14], { name: 'Stop all', kind: 'stopAll', keyboardShortcut: 'F' });
 play(banks[0].pads[1], 0.46 * dur('1:30'));
 play(banks[0].pads[16], 0.3 * dur('4:00'));
 
@@ -137,14 +146,48 @@ function stopEverything() {
   cur().forEach((p) => p.path && Object.assign(p, { state: 'stopped', positionSeconds: 0 }));
 }
 
+/** Length of each file (the region a pad plays is `trimStart..trimEnd` of it). */
+const fileDur = new Map<string, number>();
+const fileLength = (p: PadView) => (p.path ? fileDur.get(p.path) ?? p.durationSeconds + p.trimStart : 0);
+const regionLength = (p: PadView) => Math.max(0, (p.trimEnd ?? fileLength(p)) - p.trimStart);
+
+function start(p: PadView, from = 0) {
+  // choke: other playing pads of the same group stop (the core fades them out)
+  if (p.chokeGroup != null)
+    cur().forEach((o) => o !== p && o.chokeGroup === p.chokeGroup && o.path !== p.path && o.state === 'playing' && Object.assign(o, { state: 'stopped', positionSeconds: 0 }));
+  Object.assign(p, { state: 'starting', positionSeconds: from }); // the engine confirms the voice a moment later
+  setTimeout(() => { if (p.state === 'starting') { p.state = 'playing'; pushTransport(); } }, 150);
+}
+
 function trigger(i: number) {
   const p = cur()[i];
+  if (p?.kind === 'stopAll') return stopEverything();
   if (!p?.path || p.state === 'starting') return;
-  if (p.state === 'playing') p.state = 'paused';
-  else {
-    p.state = 'starting'; // the engine confirms the voice a moment later
-    setTimeout(() => { if (p.state === 'starting') { p.state = 'playing'; pushTransport(); } }, 150);
+  if (p.state !== 'playing') return start(p, p.state === 'paused' ? p.positionSeconds : 0);
+  if (p.playMode === 'toggle') p.state = 'paused';
+  else if (p.playMode === 'restart') start(p);
+  else if (p.playMode === 'stop') Object.assign(p, { state: 'stopped', positionSeconds: 0 });
+  // ignore and hold: nothing while playing
+}
+
+/** Like the core's `move_pad`: move into an empty pad swaps and renames the one left behind. */
+function movePad(from: number, to: number, mode: 'move' | 'swap' | 'copy') {
+  const ps = cur();
+  if (!ps[from] || !ps[to]) throw new Error('No such pad');
+  if (from === to) throw new Error('Invalid value');
+  if (mode === 'copy') {
+    ps[to] = { ...structuredClone(ps[from]), keyboardShortcut: null, midiNote: null, state: ps[from].path ? 'stopped' : 'empty', positionSeconds: 0 };
+    return;
   }
+  const leftEmpty = mode === 'move' && !ps[to].path && ps[to].kind === 'sample';
+  [ps[from], ps[to]] = [ps[to], ps[from]];
+  if (leftEmpty) ps[from].name = `Pad ${from + 1}`;
+}
+
+/** Follow-next: the next pad (by index, skipping empty and Stop all pads) starts. No wrap. */
+function follow(i: number) {
+  const next = cur().findIndex((q, k) => k > i && !!q.path && q.kind === 'sample');
+  if (next >= 0 && cur()[next].state !== 'playing') start(cur()[next]);
 }
 
 // Same peaks for the same path, so a pad's waveform is stable.
@@ -167,13 +210,16 @@ function startLearn(t: { target: 'pad' | 'fader'; id: number }) {
   }, 1200);
 }
 
-const SETTING_KEYS = ['themeMode', 'gridColumns', 'remoteEndpointUrl', 'bufferFrames'];
+const SETTING_KEYS = ['themeMode', 'gridColumns', 'remoteEndpointUrl', 'bufferFrames', 'padRemaining', 'globalHotkeys'];
 function setSetting(key: string, value: string) {
   if (!SETTING_KEYS.includes(key)) throw new Error(`Unknown setting: ${key}`);
   const s = snap.settings as unknown as Record<string, unknown>;
   if (key === 'remoteEndpointUrl') {
     if (value !== '' && !/^https?:\/\/[^/?#\s]/i.test(value)) throw new Error('The webhook URL must start with http:// or https://');
     s[key] = value;
+  } else if (key === 'padRemaining' || key === 'globalHotkeys') {
+    if (value !== 'true' && value !== 'false') throw new Error(`${key} must be true or false`);
+    s[key] = value === 'true';
   } else s[key] = key === 'themeMode' ? value : Number(value);
 }
 
@@ -197,12 +243,63 @@ const handlers: Record<string, (a: any) => unknown> = {
   stop_pad: ({ i }) => Object.assign(cur()[i], { state: 'stopped', positionSeconds: 0 }),
   stop_all: stopEverything,
   restart_pad: ({ i }) => { cur()[i].positionSeconds = 0; },
+  trigger_pad_restart: ({ i }) => { const p = cur()[i]; if (p.kind === 'stopAll') stopEverything(); else if (p.path) start(p); },
+  trigger_release: ({ i }) => {
+    const p = cur()[i];
+    if (p.playMode === 'hold' && (p.state === 'playing' || p.state === 'starting')) Object.assign(p, { state: 'stopped', positionSeconds: 0 });
+  },
+  // The core fades out over 800 ms (a second press within 2 s cuts at once); the demo just stops.
+  panic_stop: stopEverything,
+  move_pad: ({ from, to, mode }) => movePad(from, to, mode),
+  set_pad_play_mode: ({ i, mode }) => {
+    if (!['toggle', 'restart', 'stop', 'ignore', 'hold'].includes(mode)) throw new Error(`Unknown play mode: ${mode}`);
+    cur()[i].playMode = mode;
+  },
+  set_pad_fades: ({ i, fadeInMs, fadeOutMs }) => {
+    const c = (v: number) => Math.min(10000, Math.max(0, Math.round(v)));
+    Object.assign(cur()[i], { fadeInMs: c(fadeInMs), fadeOutMs: c(fadeOutMs) });
+  },
+  set_pad_choke: ({ i, group }) => {
+    if (group != null && !(group >= 1 && group <= 8)) throw new Error('Choke group must be 1 to 8');
+    cur()[i].chokeGroup = group;
+  },
+  set_pad_kind: ({ i, kind }) => {
+    const p = cur()[i];
+    p.kind = kind;
+    if (kind === 'stopAll') Object.assign(p, { path: null, state: 'empty', positionSeconds: 0, durationSeconds: 0, name: p.path ? p.name : 'Stop all' });
+  },
+  set_pad_trim: ({ i, start: s0, end }) => {
+    const p = cur()[i];
+    if (!p.path) throw new Error('The pad has no file');
+    const len = fileLength(p);
+    fileDur.set(p.path, len);
+    if (s0 < 0 || (end ?? len) - s0 <= 0.05 || (end != null && end > len)) throw new Error('Invalid trim region');
+    Object.assign(p, { trimStart: s0, trimEnd: end });
+    if (p.state === 'stopped') p.durationSeconds = regionLength(p);
+  },
+  // The core analyzes the file for the first/last sample above −48 dBFS; the demo pretends.
+  detect_pad_trim: ({ i }) => {
+    const p = cur()[i];
+    if (!p.path) throw new Error('The pad has no file');
+    const len = fileLength(p);
+    fileDur.set(p.path, len);
+    const found = { start: Math.min(0.18, len / 10), end: Math.max(0.3, len - 0.4) };
+    Object.assign(p, { trimStart: found.start, trimEnd: found.end });
+    if (p.state === 'stopped') p.durationSeconds = regionLength(p);
+    return found;
+  },
+  set_pad_follow: ({ i, on }) => { cur()[i].followNext = on; },
+  set_pad_color: ({ i, color }) => {
+    if (color != null && !(color >= 0 && color <= 0xffffffff)) throw new Error('Invalid colour');
+    cur()[i].color = color;
+  },
   seek_pad: ({ i, fraction }) => { cur()[i].positionSeconds = fraction * cur()[i].durationSeconds; },
   skip_pad: ({ i, seconds }) => {
     const p = cur()[i];
     p.positionSeconds = Math.min(p.durationSeconds, Math.max(0, p.positionSeconds + seconds));
   },
   assign_file: ({ i, path }) => {
+    if (cur()[i].kind === 'stopAll') throw new Error('A Stop all pad cannot hold a file. Make it a sample pad first');
     const name = String(path).split('/').pop()!.replace(/\.[^.]+$/, '');
     Object.assign(cur()[i], { path, name, state: 'stopped', positionSeconds: 0, durationSeconds: 5 + (name.length % 20) });
   },
@@ -211,7 +308,7 @@ const handlers: Record<string, (a: any) => unknown> = {
   // Like the core: an empty pad named `Pad <n>` at the end of the bank, and removal shifts the rest up.
   add_pad: ({ background }) => {
     const ps = cur();
-    ps.push({ ...mk('', 'wav', '', { color: ps.length, isBackground: background === true }), name: `Pad ${ps.length + 1}` });
+    ps.push({ ...mk('', 'wav', '', { color: null, isBackground: background === true }), name: `Pad ${ps.length + 1}` });
   },
   remove_pad: ({ i }) => {
     if (cur().length < 2) throw new Error('Cannot remove the last pad of a bank');
@@ -273,6 +370,9 @@ const handlers: Record<string, (a: any) => unknown> = {
     return id;
   },
   switch_tab: ({ i }) => { stopEverything(); snap.activeBank = i; },
+  // Like the core: clamp, no wrap, false at the ends.
+  next_bank: () => snap.activeBank + 1 < snap.banks.length && (stopEverything(), snap.activeBank++, true),
+  prev_bank: () => snap.activeBank > 0 && (stopEverything(), snap.activeBank--, true),
   add_bank: ({ name }) => { snap.banks.push({ id: `b${Date.now()}`, name, pads: pads([], [], [], [], []) }); },
   rename_bank: ({ i, name }) => { snap.banks[i].name = name; },
   delete_bank: ({ i }) => {
@@ -284,7 +384,7 @@ const handlers: Record<string, (a: any) => unknown> = {
 // Commands that change the snapshot (not just transport) re-publish it afterwards.
 // Continuous volume changes are coalesced (see pushCoalesced).
 const continuous = new Set(['update_fader_volume', 'update_master_volume', 'update_pad_volume']);
-const quiet = new Set(['get_state', 'get_waveform', 'plugin:dialog|open', 'play_pad', 'stop_pad', 'stop_all', 'restart_pad', 'seek_pad', 'skip_pad']);
+const quiet = new Set(['get_state', 'get_waveform', 'plugin:dialog|open', 'play_pad', 'stop_pad', 'stop_all', 'restart_pad', 'seek_pad', 'skip_pad', 'trigger_release', 'trigger_pad_restart', 'panic_stop']);
 
 export function startDemo() {
   if (urlSplash === '1') restartEngine();
@@ -299,6 +399,8 @@ export function startDemo() {
       return pushState();
     },
     midiCc,
+    /** A native app-menu item, as the shell emits it (`menu` event with the item id). */
+    menu: (id: string) => emit('menu', id),
     /** Feeds only the 7-bit steps that change, ~100 per second at most, like a real controller. */
     midiSweep(cc: number, from: number, to: number, ms: number) {
       const steps = Math.max(1, Math.round(ms / 10));
@@ -332,14 +434,17 @@ export function startDemo() {
     const now = performance.now();
     const dt = (now - last) / 1000;
     last = now;
-    for (const p of cur()) {
-      if (p.state !== 'playing') continue;
+    cur().forEach((p, i) => {
+      if (p.state !== 'playing') return;
       p.positionSeconds += dt;
       if (p.positionSeconds >= p.durationSeconds) {
         if (p.isLooping) p.positionSeconds %= p.durationSeconds;
-        else Object.assign(p, { state: 'stopped', positionSeconds: 0 });
+        else {
+          Object.assign(p, { state: 'stopped', positionSeconds: 0 });
+          if (p.followNext) follow(i); // a natural end
+        }
       }
-    }
+    });
     void pushTransport();
   }, 100);
 
