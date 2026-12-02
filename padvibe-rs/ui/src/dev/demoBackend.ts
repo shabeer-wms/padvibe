@@ -22,6 +22,7 @@ const mk = (name: string, ext: string, d: string, over: Partial<PadView>): PadVi
   name, path: name ? `/samples/${name}.${ext}` : null, color: null, isLooping: false,
   keyboardShortcut: null, midiNote: null, volume: 1, isBackground: false, faderId: null,
   deviceName: null, outputChannels: null, filterType: 'none', filterFrequency: 20000,
+  playMode: 'toggle', fadeInMs: 0, fadeOutMs: 0, chokeGroup: null, kind: 'sample', trimStart: 0, trimEnd: null, followNext: false,
   state: name ? 'stopped' : 'empty', positionSeconds: 0, durationSeconds: d ? dur(d) : 0, ...over,
 });
 
@@ -65,6 +66,7 @@ const snap: StateSnapshot = {
   settings: {
     selectedAudioDeviceName: 'Scarlett 2i2', remoteEndpointUrl: '', webhookIntervalMs: 1000, gridColumns: 5,
     themeMode: urlTheme === 'light' || urlTheme === 'system' ? urlTheme : 'dark', midiDeviceName: 'RODECaster Pro', bufferFrames: 256,
+    padRemaining: true, globalHotkeys: false,
   },
   audioDevices: [
     { id: 0, name: 'Scarlett 2i2', channels: 2, isDefault: true, isSelected: true },
