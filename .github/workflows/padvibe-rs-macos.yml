@@ -1,0 +1,41 @@
+name: padvibe-rs macOS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/rust-rewrite]
+    paths: ['padvibe-rs/**', '.github/workflows/padvibe-rs-macos.yml']
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, os: macos-14 }
+          - { arch: x86_64, os: macos-15-intel }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: padvibe-rs/ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: padvibe-rs/src-tauri
+      - name: Install UI dependencies
+        working-directory: padvibe-rs/ui
+        run: npm ci
+      # Ad-hoc signature (not notarized): Gatekeeper will warn on first open.
+      - name: Build app and dmg
+        working-directory: padvibe-rs
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+        run: ./ui/node_modules/.bin/tauri build --bundles app,dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PadVibe-macos-${{ matrix.arch }}
+          path: padvibe-rs/src-tauri/target/release/bundle/dmg/*.dmg
