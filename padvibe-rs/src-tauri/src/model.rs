@@ -159,7 +159,7 @@ impl Default for Pad {
             trim_start: 0.0,
             trim_end: None,
             follow_next: false,
-            send_program: true,
+            send_program: false,
             program_volume: 1.0,
         }
     }

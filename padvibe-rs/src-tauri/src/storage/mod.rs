@@ -310,7 +310,7 @@ fn pad_from_row(r: &Row) -> Pad {
         trim_start: col(r, "trim_start").unwrap_or(d.trim_start),
         trim_end: col(r, "trim_end"),
         follow_next: col::<i64>(r, "follow_next") == Some(1),
-        send_program: col::<i64>(r, "send_program") != Some(0),
+        send_program: col::<i64>(r, "send_program") == Some(1),
         program_volume: col::<f64>(r, "program_volume").filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(0.0, 1.0)),
     };
     pad.normalize_features();

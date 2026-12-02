@@ -140,6 +140,7 @@ fn rig() -> Rig {
         let (storage, _) = Storage::open(&dir.path().join("db")).unwrap();
         let mut pads: Vec<Pad> = (1..=4).map(Pad::empty).collect();
         pads[0].name = "Morning Show".into();
+        pads[0].send_program = true; // pads are off air by default; this one goes to air
         pads[0].path = Some(tone.to_string_lossy().into_owned());
         storage.save_group(&PadGroup { id: "default".into(), name: "Default".into(), pads }, 0).unwrap();
     }
@@ -339,7 +340,7 @@ fn inputs_program_settings_and_pad_sends_apply_and_persist() {
     }
     r.ctl.set_setting("programVolume", "0.25").unwrap();
 
-    // Pads go to air by default; the send is per pad and persisted.
+    // The send is per pad and persisted (new pads default to off air, see storage_broadcast).
     let pad = &r.ctl.state_snapshot().banks[0].pads[0];
     assert_eq!((pad.send_program, pad.program_volume), (true, 1.0));
     r.ctl.set_pad_program(0, false, 0.3).unwrap();

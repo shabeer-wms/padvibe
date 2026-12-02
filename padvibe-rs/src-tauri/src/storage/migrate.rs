@@ -34,7 +34,7 @@ CREATE TABLE pads (
     trim_start REAL NOT NULL DEFAULT 0,
     trim_end REAL,
     follow_next INTEGER NOT NULL DEFAULT 0,
-    send_program INTEGER NOT NULL DEFAULT 1,
+    send_program INTEGER NOT NULL DEFAULT 0,
     program_volume REAL NOT NULL DEFAULT 1,
     FOREIGN KEY (group_id) REFERENCES pad_groups (id) ON DELETE CASCADE
 );
@@ -53,7 +53,7 @@ const FEATURE_COLUMNS: [(&str, &str); 10] = [
     ("trim_start", "REAL NOT NULL DEFAULT 0"),
     ("trim_end", "REAL"),
     ("follow_next", "INTEGER NOT NULL DEFAULT 0"),
-    ("send_program", "INTEGER NOT NULL DEFAULT 1"),
+    ("send_program", "INTEGER NOT NULL DEFAULT 0"),
     ("program_volume", "REAL NOT NULL DEFAULT 1"),
 ];
 

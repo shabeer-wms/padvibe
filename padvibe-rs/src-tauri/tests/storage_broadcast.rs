@@ -17,7 +17,7 @@ fn early_v2_files_get_the_pad_send_columns_defaulting_on() {
     drop(conn);
     let (s, _) = Storage::open(dir.path()).unwrap();
     let pad = &s.load_groups().unwrap()[0].pads[0];
-    assert_eq!((pad.send_program, pad.program_volume), (true, 1.0));
+    assert_eq!((pad.send_program, pad.program_volume), (false, 1.0));
 }
 
 #[test]
