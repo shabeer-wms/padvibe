@@ -33,6 +33,8 @@ pub struct Core {
     pub library: PathBuf,
     pub stop: Arc<AtomicBool>,
     ticker: Mutex<Option<JoinHandle<()>>>,
+    /// The runtime of the HTTP API, timer socket and webhook (`api::start`).
+    api: Mutex<Option<tokio::runtime::Runtime>>,
 }
 
 impl Core {
@@ -54,9 +56,17 @@ impl Core {
         Ok(())
     }
 
-    /// Stops the tick, saves pending values, stops all audio and closes the streams. Idempotent.
+    pub(crate) fn set_api(&self, rt: tokio::runtime::Runtime) {
+        *self.api.lock().unwrap_or_else(|e| e.into_inner()) = Some(rt);
+    }
+
+    /// Stops the API servers and the tick, saves pending values, stops all audio and closes the
+    /// streams. Idempotent.
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(rt) = self.api.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            rt.shutdown_timeout(Duration::from_millis(500)); // closes the listeners
+        }
         if let Some(t) = self.ticker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = t.join();
         }
@@ -108,8 +118,7 @@ pub fn boot(
     if let Some(r) = report {
         ctl.set_upgrade_report(r.reset_pad_devices);
     }
-    // Task 15/16b hook: start the HTTP API (9696), the timer WebSocket (9697) and the webhook
-    // poster here and report their real status. Until then both ports say they are not running.
+    // `api::start` replaces this with the real status once the servers are bound.
     ctl.set_port_status(PortStatus::Unavailable(NOT_STARTED.into()), PortStatus::Unavailable(NOT_STARTED.into()));
     if let Some(ports) = midi {
         ctl.attach_midi(ports);
@@ -131,6 +140,7 @@ pub fn boot(
         library,
         stop: Arc::new(AtomicBool::new(false)),
         ticker: Mutex::new(None),
+        api: Mutex::new(None),
     });
     let ticker = {
         let core = core.clone();
@@ -209,6 +219,8 @@ pub fn run() {
                 std::thread::Builder::new().name("padvibe-events".into()).spawn(move || crate::events::pump(app, outbox, stop))?;
             }
             signals::install(core.clone());
+            let any = |port| std::net::SocketAddr::from(([0, 0, 0, 0], port));
+            crate::api::start(core.clone(), any(9696), any(9697))?;
             autoplay(core.clone());
             // The pump registers global hotkeys from each state it sends: send the first one now.
             emitter.state(&core.with(|c| c.state_snapshot())?);

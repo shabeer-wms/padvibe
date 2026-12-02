@@ -80,6 +80,11 @@ impl Controller {
         Ok(())
     }
 
+    /// What the webhook posts to: (`remoteEndpointUrl`, `webhookIntervalMs`).
+    pub fn webhook_target(&self) -> (String, u64) {
+        (self.settings.remote_endpoint_url.clone(), self.settings.webhook_interval_ms)
+    }
+
     /// The buffer size the next engine starts with.
     pub fn buffer_frames(&self) -> u32 {
         self.buffer_frames
