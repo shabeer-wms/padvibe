@@ -1,3 +1,5 @@
+pub mod decks;
+pub mod broadcast;
 pub mod library;
 mod migrate;
 
@@ -85,6 +87,8 @@ impl Storage {
         if let Err(e) = migrate::import_legacy_json(&mut conn, dir) {
             tracing::warn!("pads.json import failed: {e}");
         }
+        decks::ensure_tables(&conn)?;
+        broadcast::ensure_tables(&conn)?;
         Ok((Storage { conn }, report))
     }
 
@@ -93,6 +97,8 @@ impl Storage {
     pub fn in_memory() -> Result<Storage> {
         let mut conn = Connection::open_in_memory()?;
         migrate::create_v2(&mut conn)?;
+        decks::ensure_tables(&conn)?;
+        broadcast::ensure_tables(&conn)?;
         Ok(Storage { conn })
     }
 
@@ -251,8 +257,9 @@ fn upsert_pad(tx: &Transaction, group_id: &str, idx: usize, p: &Pad) -> rusqlite
     tx.prepare_cached(
         "INSERT INTO pads (group_id, idx, name, color, path, is_looping, keyboard_shortcut, midi_note, volume,
                            is_background, fader_id, device_id, device_name, output_channels, filter_type, filter_frequency,
-                           play_mode, fade_in_ms, fade_out_ms, choke_group, kind, trim_start, trim_end, follow_next)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           play_mode, fade_in_ms, fade_out_ms, choke_group, kind, trim_start, trim_end, follow_next,
+                           send_program, program_volume)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(group_id, idx) DO UPDATE SET
             name = excluded.name, color = excluded.color, path = excluded.path, is_looping = excluded.is_looping,
             keyboard_shortcut = excluded.keyboard_shortcut, midi_note = excluded.midi_note, volume = excluded.volume,
@@ -261,13 +268,14 @@ fn upsert_pad(tx: &Transaction, group_id: &str, idx: usize, p: &Pad) -> rusqlite
             filter_type = excluded.filter_type, filter_frequency = excluded.filter_frequency,
             play_mode = excluded.play_mode, fade_in_ms = excluded.fade_in_ms, fade_out_ms = excluded.fade_out_ms,
             choke_group = excluded.choke_group, kind = excluded.kind, trim_start = excluded.trim_start,
-            trim_end = excluded.trim_end, follow_next = excluded.follow_next",
+            trim_end = excluded.trim_end, follow_next = excluded.follow_next,
+            send_program = excluded.send_program, program_volume = excluded.program_volume",
     )?
     .execute(params![
         group_id, idx as i64, p.name, p.color, p.path, p.is_looping, p.keyboard_shortcut, p.midi_note, p.volume,
         p.is_background, p.fader_id, p.device_id, p.device_name, channels, p.filter_type.as_db(), p.filter_frequency,
         p.play_mode.as_db(), p.fade_in_ms, p.fade_out_ms, p.choke_group, p.kind.as_db(), p.trim_start, p.trim_end,
-        p.follow_next
+        p.follow_next, p.send_program, p.program_volume
     ])?;
     Ok(())
 }
@@ -302,6 +310,8 @@ fn pad_from_row(r: &Row) -> Pad {
         trim_start: col(r, "trim_start").unwrap_or(d.trim_start),
         trim_end: col(r, "trim_end"),
         follow_next: col::<i64>(r, "follow_next") == Some(1),
+        send_program: col::<i64>(r, "send_program") != Some(0),
+        program_volume: col::<f64>(r, "program_volume").filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(0.0, 1.0)),
     };
     pad.normalize_features();
     pad

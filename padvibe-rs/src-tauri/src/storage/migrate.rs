@@ -34,6 +34,8 @@ CREATE TABLE pads (
     trim_start REAL NOT NULL DEFAULT 0,
     trim_end REAL,
     follow_next INTEGER NOT NULL DEFAULT 0,
+    send_program INTEGER NOT NULL DEFAULT 1,
+    program_volume REAL NOT NULL DEFAULT 1,
     FOREIGN KEY (group_id) REFERENCES pad_groups (id) ON DELETE CASCADE
 );
 CREATE UNIQUE INDEX pads_group_idx ON pads (group_id, idx);
@@ -42,7 +44,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
 ";
 
 /// (name, definition) of the pad-feature columns.
-const FEATURE_COLUMNS: [(&str, &str); 8] = [
+const FEATURE_COLUMNS: [(&str, &str); 10] = [
     ("play_mode", "TEXT NOT NULL DEFAULT 'toggle'"),
     ("fade_in_ms", "INTEGER NOT NULL DEFAULT 0"),
     ("fade_out_ms", "INTEGER NOT NULL DEFAULT 0"),
@@ -51,6 +53,8 @@ const FEATURE_COLUMNS: [(&str, &str); 8] = [
     ("trim_start", "REAL NOT NULL DEFAULT 0"),
     ("trim_end", "REAL"),
     ("follow_next", "INTEGER NOT NULL DEFAULT 0"),
+    ("send_program", "INTEGER NOT NULL DEFAULT 1"),
+    ("program_volume", "REAL NOT NULL DEFAULT 1"),
 ];
 
 fn add_feature_columns(tx: &Transaction) -> rusqlite::Result<()> {

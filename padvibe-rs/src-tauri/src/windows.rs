@@ -7,6 +7,8 @@ use tauri::{AppHandle, DragDropEvent, Manager, Runtime, WebviewUrl, WebviewWindo
 use crate::events::emit_to_all;
 
 pub const TIMER: &str = "timer";
+pub const BROADCAST: &str = "broadcast";
+pub const DECKS: &str = "decks";
 
 /// The second launch's request: show and focus the running window.
 pub fn focus_main<R: Runtime>(app: &AppHandle<R>) {
@@ -43,6 +45,30 @@ pub fn open_timer<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// The Broadcast and Deck windows (`index.html?window=<name>`), created on first open and then
+/// shown and focused. Size and position come back from the window-state plugin.
+pub fn open_window<R: Runtime>(app: &AppHandle<R>, name: &str) -> Result<(), String> {
+    let (title, min) = match name {
+        BROADCAST => ("PadVibe Broadcast", (900.0, 600.0)),
+        DECKS => ("PadVibe Decks", (760.0, 560.0)),
+        _ => return Err(format!("Unknown window: {name}")),
+    };
+    let open = || -> tauri::Result<()> {
+        if let Some(w) = app.get_webview_window(name) {
+            w.show()?;
+            return w.set_focus();
+        }
+        WebviewWindowBuilder::new(app, name, WebviewUrl::App(format!("index.html?window={name}").into()))
+            .title(title)
+            .inner_size(1100.0, 760.0)
+            .min_inner_size(min.0, min.1)
+            .resizable(true)
+            .build()?;
+        Ok(())
+    };
+    open().map_err(|e| e.to_string())
+}
+
 /// Payload of `file_drop` (`FileDrop` in `types.ts`): x/y in CSS pixels.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct FileDrop {
@@ -62,7 +88,8 @@ pub fn file_drop(paths: &[std::path::PathBuf], physical: (f64, f64), scale: f64)
 
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     match event {
-        WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) if window.label() == "main" => {
+        // The Deck window takes file drops too (onto a playlist).
+        WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) if matches!(window.label(), "main" | DECKS) => {
             let scale = window.scale_factor().unwrap_or(1.0);
             emit_to_all(window.app_handle(), "file_drop", file_drop(paths, (position.x, position.y), scale));
         }

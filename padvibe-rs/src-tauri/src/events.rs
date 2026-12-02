@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter as _, Runtime};
 
-use crate::controller::LearnTarget;
+use crate::controller::{BroadcastView, DecksView, LearnTarget};
 use crate::snapshot::{Emitter, LevelsSnapshot, StateSnapshot, TransportSnapshot};
 
 /// One slot holding the newest value. `push` never waits on the consumer.
@@ -71,6 +71,8 @@ pub struct Outbox {
     pub state: Coalescer<StateSnapshot>,
     pub transport: Coalescer<TransportSnapshot>,
     pub levels: Coalescer<LevelsSnapshot>,
+    pub decks: Coalescer<DecksView>,
+    pub broadcast: Coalescer<BroadcastView>,
     /// Woken by any push so the pump does not poll.
     wake: Coalescer<()>,
 }
@@ -97,6 +99,12 @@ impl Outbox {
         if let Some(l) = self.levels.take() {
             f(Pending::Levels(l));
         }
+        if let Some(d) = self.decks.take() {
+            f(Pending::Decks(d));
+        }
+        if let Some(b) = self.broadcast.take() {
+            f(Pending::Broadcast(b));
+        }
     }
 }
 
@@ -104,6 +112,8 @@ pub enum Pending {
     State(StateSnapshot),
     Transport(TransportSnapshot),
     Levels(LevelsSnapshot),
+    Decks(DecksView),
+    Broadcast(BroadcastView),
 }
 
 /// Payload of `midi_learned` and argument of `start_learn` (`LearnTarget` in `types.ts`).
@@ -155,6 +165,14 @@ impl Emitter for TauriEmitter {
         // The UI's `MidiLearned` is the learn target (index), not the Trigger ID it got.
         emit_to_all(&self.app, "midi_learned", learned(target));
     }
+    fn decks(&self, d: &DecksView) {
+        self.outbox.decks.push(d.clone());
+        self.outbox.poke();
+    }
+    fn broadcast(&self, b: &BroadcastView) {
+        self.outbox.broadcast.push(b.clone());
+        self.outbox.poke();
+    }
 }
 
 pub fn emit_to_all<R: Runtime, S: Serialize + Clone>(app: &AppHandle<R>, event: &str, payload: S) {
@@ -174,6 +192,8 @@ pub fn pump(app: AppHandle, outbox: std::sync::Arc<Outbox>, stop: std::sync::Arc
             }
             Pending::Transport(t) => emit_to_all(&app, "transport", t),
             Pending::Levels(l) => emit_to_all(&app, "levels", l),
+            Pending::Decks(d) => emit_to_all(&app, "deckState", d),
+            Pending::Broadcast(b) => emit_to_all(&app, "broadcast", b),
         });
     }
 }

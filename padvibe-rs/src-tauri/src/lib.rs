@@ -2,6 +2,8 @@ pub mod api;
 pub mod app;
 pub mod clock;
 pub mod commands;
+pub mod commands_broadcast;
+pub mod commands_decks;
 pub mod controller;
 pub mod events;
 pub mod hotkeys;

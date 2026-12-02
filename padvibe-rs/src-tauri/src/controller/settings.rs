@@ -31,6 +31,12 @@ impl Controller {
     /// (4, 5, 6, 8, 10); `bufferFrames` is saved and applies on the next engine restart.
     pub fn set_setting(&mut self, key: &str, value: &str) -> CtlResult {
         let value = value.trim();
+        if let Some(r) = self.set_deck_setting(key, value) {
+            return r;
+        }
+        if let Some(r) = self.set_broadcast_setting(key, value) {
+            return r;
+        }
         let s = &mut self.settings;
         match key {
             "themeMode" => {
@@ -102,6 +108,7 @@ impl Controller {
         self.voices.clear();
         self.levels = LevelsSnapshot::default();
         self.engine.set_master_volume(gain(self.master_volume));
+        self.apply_broadcast_to_engine();
         self.apply_stored_device();
         self.dirty = true;
         old

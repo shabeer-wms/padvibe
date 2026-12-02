@@ -26,6 +26,8 @@
           "trimStart": 0.0,
           "trimEnd": null,
           "followNext": false,
+          "sendProgram": true,
+          "programVolume": 1.0,
           "state": "stopped",
           "positionSeconds": 0.0,
           "durationSeconds": 0.0
@@ -55,5 +57,78 @@
   "localIp": "192.168.1.2",
   "logPath": "/tmp/logs",
   "learning": false,
-  "startupError": "boom"
+  "startupError": "boom",
+  "decks": {
+    "count": 2,
+    "crossfader": 0.5,
+    "decks": [
+      {
+        "index": 0,
+        "path": null,
+        "title": "",
+        "positionS": 0.0,
+        "durationS": 0.0,
+        "playing": false,
+        "volume": 1.0,
+        "toProgram": true,
+        "toCue": false,
+        "cueS": null,
+        "level": { "l": 0.0, "r": 0.0 },
+        "playlistId": null
+      }
+    ],
+    "playlists": [],
+    "autoNext": false,
+    "fadeMs": 0
+  },
+  "broadcast": {
+    "state": "live",
+    "profileId": 1,
+    "error": null,
+    "elapsedS": 12,
+    "listeners": 7,
+    "title": "Pad 1",
+    "programVolume": 1.0,
+    "duckDb": -12.0,
+    "programPeak": { "l": 0.5, "r": 0.5 },
+    "profiles": [
+      {
+        "id": 1,
+        "name": "Station",
+        "kind": "icecast",
+        "host": "radio.example.test",
+        "port": 8000,
+        "mount": "/live",
+        "user": "",
+        "hasPassword": true,
+        "tls": false,
+        "format": "mp3",
+        "bitrate": 128,
+        "sampleRate": 44100,
+        "channels": 2,
+        "nameTag": "PadVibe",
+        "description": "",
+        "genre": "",
+        "public": false
+      }
+    ],
+    "inputs": [
+      {
+        "id": 1,
+        "deviceName": "Mic",
+        "channels": [0, null],
+        "name": "Mic",
+        "volume": 1.0,
+        "mute": false,
+        "toProgram": true,
+        "monitor": false,
+        "talkover": true,
+        "level": { "l": 0.0, "r": 0.0 },
+        "status": "ok"
+      }
+    ],
+    "cueDevice": null,
+    "cueChannels": null,
+    "autoConnect": false
+  }
 }

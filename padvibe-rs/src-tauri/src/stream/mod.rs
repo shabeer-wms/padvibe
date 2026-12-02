@@ -159,6 +159,19 @@ async fn stopped(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|s| *s).await;
 }
 
+/// Stream profile test: validates `cfg`, connects and completes the source handshake (same
+/// method order and credentials as going live), then hangs up without sending audio.
+pub async fn probe(cfg: &StreamConfig, password: &str) -> Result<String, String> {
+    cfg.validate()?;
+    match icecast::open(cfg, password).await {
+        Ok(mut io) => {
+            let _ = io.shutdown().await;
+            Ok(format!("Connected to {}: the server accepted the login", cfg.place()))
+        }
+        Err(Fail::Retry(m) | Fail::Fatal(m)) => Err(m),
+    }
+}
+
 const STABLE: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);

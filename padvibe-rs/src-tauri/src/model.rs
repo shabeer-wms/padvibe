@@ -128,6 +128,10 @@ pub struct Pad {
     /// Seconds; always > `trim_start` when set.
     pub trim_end: Option<f64>,
     pub follow_next: bool,
+    /// Also sent to the Program (on-air) bus.
+    pub send_program: bool,
+    /// Program send fader position, 0..=1.
+    pub program_volume: f64,
 }
 
 impl Default for Pad {
@@ -155,6 +159,8 @@ impl Default for Pad {
             trim_start: 0.0,
             trim_end: None,
             follow_next: false,
+            send_program: true,
+            program_volume: 1.0,
         }
     }
 }

@@ -127,6 +127,7 @@ impl Controller {
         }
         let start = if from_start { pad.trim_start } else { self.tracks.get(&path).map_or(0.0, |t| t.position) };
         self.start_voice(path.clone(), &pad, start);
+        self.set_now_playing(&pad.name);
         self.tracks.get_mut(&path).expect("just started").pad = i;
         self.follow_visited.insert(i);
     }
@@ -151,6 +152,8 @@ impl Controller {
             end_seconds: pad.trim_end,
             fade_in_ms: pad.fade_in_ms,
             fade_out_ms: pad.fade_out_ms,
+            to_program: pad.send_program,
+            program_gain: gain(pad.program_volume),
             ..Default::default()
         });
         let t = self.tracks.entry(path).or_default();
@@ -423,6 +426,9 @@ impl Controller {
     // ---- engine events and the tick ----
 
     pub fn handle_engine_event(&mut self, e: EngineEvent) {
+        if self.deck_event(&e) {
+            return;
+        }
         match e {
             EngineEvent::VoiceStarted { voice, path, duration_s } => {
                 tracing::info!(voice, %path, duration_s, "VoiceStarted");
@@ -490,7 +496,8 @@ impl Controller {
                 self.emitter.notice(&message);
                 self.engine_error = Some(message);
             }
-            EngineEvent::ProgramTapReady { .. } | EngineEvent::InputStatus { .. } => {} // broadcast wiring is not here yet
+            EngineEvent::ProgramTapReady { .. } => self.program_tap_ready(),
+            EngineEvent::InputStatus { .. } => {} // the status comes with the snapshot's input meters
         }
         self.dirty = true;
     }
@@ -507,6 +514,8 @@ impl Controller {
         self.flush_volume_saves(now, false);
         self.apply_device_changes(now, false);
         self.refresh_from_engine();
+        self.tick_decks(now);
+        self.tick_broadcast(now);
         self.flush(now);
     }
 
@@ -548,6 +557,7 @@ impl Controller {
                 }
             }
         }
+        self.broadcast_meters(snap.program_peak, &snap.inputs);
         self.voices = snap.voices;
         self.levels = snap.levels.into();
         let devices = self.engine.devices();

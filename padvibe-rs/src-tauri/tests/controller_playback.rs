@@ -501,6 +501,13 @@ fn keys(v: &Value, prefix: &str, out: &mut std::collections::BTreeSet<String>) {
     }
 }
 
+fn golden_broadcast() -> Value {
+    let golden: Value = serde_json::from_str(include_str!("fixtures/state_snapshot.golden.json")).unwrap();
+    let mut b = golden["broadcast"].clone();
+    b["profiles"][0]["id"] = Value::Null; // a new profile
+    b
+}
+
 #[test]
 fn state_snapshot_keys_match_golden() {
     let mut r = rig();
@@ -509,6 +516,14 @@ fn state_snapshot_keys_match_golden() {
     r.ctl.set_local_ip(Some("192.168.1.2".into()));
     r.ctl.set_log_path("/tmp/logs".into());
     r.ctl.set_startup_error(Some("boom".into()));
+    // One stream profile and one input, so their keys are compared too.
+    r.ctl.set_secret_store(Arc::new(padvibe_lib::controller::MemorySecrets::default()));
+    let profile = serde_json::from_value(golden_broadcast()["profiles"][0].clone()).unwrap();
+    r.ctl.stream_profile_save(profile, Some("pw".into())).unwrap();
+    let input = serde_json::from_value(serde_json::json!({"id": null, "deviceName": "Mic", "channels": [0, null],
+        "name": "Mic", "mute": false, "toProgram": true, "monitor": false, "talkover": true}))
+    .unwrap();
+    r.ctl.set_input(input).unwrap();
     r.until("devices listed", |r| !r.ctl.state_snapshot().audio_devices.is_empty());
     let got = serde_json::to_value(r.ctl.state_snapshot()).unwrap();
     let golden: Value = serde_json::from_str(include_str!("fixtures/state_snapshot.golden.json")).unwrap();

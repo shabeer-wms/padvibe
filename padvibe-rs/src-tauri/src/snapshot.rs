@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::api::diagnostics::PortStatus;
 use crate::audio::mixer::BlockLevels;
-use crate::controller::LearnTarget;
+use crate::controller::{BroadcastView, DecksView, LearnTarget};
 use crate::model::{FilterType, PadKind, PlayMode, ThemeMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -44,6 +44,8 @@ pub struct PadView {
     pub trim_start: f64,
     pub trim_end: Option<f64>,
     pub follow_next: bool,
+    pub send_program: bool,
+    pub program_volume: f64,
     pub state: PadState,
     pub position_seconds: f64,
     pub duration_seconds: f64,
@@ -131,6 +133,8 @@ pub struct StateSnapshot {
     pub log_path: String,
     pub learning: bool,
     pub startup_error: Option<String>,
+    pub decks: DecksView,
+    pub broadcast: BroadcastView,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -176,6 +180,10 @@ pub trait Emitter: Send + Sync {
     fn notice(&self, message: &str);
     /// MIDI Learn assigned Trigger ID `id` to `target` (the `midi_learned` event).
     fn midi_learned(&self, _target: LearnTarget, _id: i64) {}
+    /// The `deckState` event (latest value only, at most 30 Hz).
+    fn decks(&self, _d: &DecksView) {}
+    /// The `broadcast` event (latest value only, at most 30 Hz).
+    fn broadcast(&self, _b: &BroadcastView) {}
 }
 
 /// Test double that keeps everything it is given.
@@ -186,6 +194,8 @@ pub struct RecordingEmitter {
     pub levels: Mutex<Vec<LevelsSnapshot>>,
     pub notices: Mutex<Vec<String>>,
     pub learned: Mutex<Vec<(LearnTarget, i64)>>,
+    pub decks: Mutex<Vec<DecksView>>,
+    pub broadcasts: Mutex<Vec<BroadcastView>>,
 }
 
 fn push<T>(m: &Mutex<Vec<T>>, v: T) {
@@ -207,5 +217,11 @@ impl Emitter for RecordingEmitter {
     }
     fn midi_learned(&self, target: LearnTarget, id: i64) {
         push(&self.learned, (target, id));
+    }
+    fn decks(&self, d: &DecksView) {
+        push(&self.decks, d.clone());
+    }
+    fn broadcast(&self, b: &BroadcastView) {
+        push(&self.broadcasts, b.clone());
     }
 }

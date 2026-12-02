@@ -64,7 +64,7 @@ impl Core {
         if let Some(mut c) = ctl {
             c.flush_pending();
             c.stop_all();
-            drop(c); // drops the engine: streams close, the engine thread is joined
+            drop(c); // drops the engine (streams close, its thread is joined) and the streamer (flushed, joined)
             tracing::info!("shutdown complete");
         }
     }
@@ -115,6 +115,7 @@ pub fn boot(
         ctl.attach_midi(ports);
     }
     ctl.apply_stored_device();
+    ctl.auto_connect();
     let s = ctl.state_snapshot();
     let bank = &s.banks[s.active_bank];
     let assigned: Vec<String> = bank

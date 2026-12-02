@@ -97,6 +97,8 @@ fn pad_roundtrip_keeps_every_field() {
         trim_start: 0.5,
         trim_end: Some(2.5),
         follow_next: true,
+        send_program: false,
+        program_volume: 0.6,
     };
     let mut g = group("g", 2);
     g.pads[1] = pad.clone();

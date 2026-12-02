@@ -13,7 +13,7 @@ fn main() {
     assert_eq!(titles[titles.len() - 5..], ["File", "Edit", "View", "Window", "Help"]);
     assert_eq!(titles.len(), if cfg!(target_os = "macos") { 6 } else { 5 });
     let ids: BTreeSet<String> = subs.iter().flat_map(|s| s.items().unwrap()).map(|i| i.id().0.clone()).collect();
-    for id in menu::UI_IDS.iter().chain(&[menu::TIMER, menu::FULLSCREEN, menu::NEXT_BANK, menu::PREV_BANK, menu::HELP]) {
+    for id in menu::UI_IDS.iter().chain(&[menu::TIMER, menu::BROADCAST, menu::DECKS, menu::FULLSCREEN, menu::NEXT_BANK, menu::PREV_BANK, menu::HELP]) {
         assert!(ids.contains(*id), "missing {id}");
     }
     println!("menu: ok");

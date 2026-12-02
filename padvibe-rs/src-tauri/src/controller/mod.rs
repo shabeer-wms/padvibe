@@ -28,6 +28,8 @@ pub use crate::snapshot::PadState;
 pub use midi::LearnTarget;
 
 mod banks;
+mod broadcast;
+mod decks;
 mod devices;
 mod faders;
 mod library;
@@ -36,6 +38,8 @@ mod pads;
 mod playback;
 mod settings;
 
+pub use broadcast::{BroadcastView, InputArg, InputDeviceView, InputView, Keychain, MemorySecrets, SecretStore, StereoLevel, StreamProfileView};
+pub use decks::{deck_gain, DeckLevel, DeckView, DecksView};
 pub use library::is_supported_audio;
 pub use settings::stored_buffer_frames;
 
@@ -74,6 +78,10 @@ pub enum CtlError {
     StopAllPad,
     /// A trim outside the file, or an end less than 50 ms after the start.
     InvalidTrim,
+    /// A load onto a playing deck (1-based deck number).
+    DeckPlaying(usize),
+    /// A broadcast failure (stream config, keychain, connection), shown verbatim.
+    Broadcast(String),
 }
 
 impl std::fmt::Display for CtlError {
@@ -93,6 +101,8 @@ impl std::fmt::Display for CtlError {
             CtlError::InvalidTrim => {
                 f.write_str("Trim must start at 0 s or later and end at least 50 ms after the start, within the file")
             }
+            CtlError::DeckPlaying(n) => write!(f, "Deck {n} is playing: pause it first"),
+            CtlError::Broadcast(m) => f.write_str(m),
         }
     }
 }
@@ -231,6 +241,8 @@ pub struct Controller {
     dirty: bool,
     last_state: Option<Instant>,
     last_transport: Option<Instant>,
+    decks: decks::Decks,
+    broadcast: broadcast::Broadcast,
     was_active: bool,
 }
 
@@ -253,7 +265,9 @@ impl Controller {
         let faders = storage.load_faders()?;
         let settings = storage.load_settings()?;
         let buffer_frames = settings::stored_buffer_frames(&storage);
-        Ok(Controller {
+        let decks = decks::Decks::load(&storage)?;
+        let broadcast = broadcast::Broadcast::load(&storage)?;
+        let mut ctl = Controller {
             storage,
             engine,
             events,
@@ -293,7 +307,11 @@ impl Controller {
             last_state: None,
             last_transport: None,
             was_active: false,
-        })
+            decks,
+            broadcast,
+        };
+        ctl.apply_broadcast_to_engine();
+        Ok(ctl)
     }
 
     // ---- inputs owned by other parts of the app ----
@@ -353,6 +371,8 @@ impl Controller {
             trim_start: pad.trim_start,
             trim_end: pad.trim_end,
             follow_next: pad.follow_next,
+            send_program: pad.send_program,
+            program_volume: pad.program_volume,
             state: self.state_of(pad),
             position_seconds: position,
             duration_seconds: duration,
@@ -426,6 +446,8 @@ impl Controller {
             log_path: self.log_path.clone(),
             learning: self.learn.is_some(),
             startup_error: self.startup_error.clone(),
+            decks: self.decks_view(),
+            broadcast: self.broadcast_view(),
         }
     }
 
@@ -434,7 +456,7 @@ impl Controller {
         let timer_voices: Vec<TimerVoice> = self
             .voices
             .iter()
-            .filter(|v| !self.tracks.get(&v.path).is_some_and(|t| t.background))
+            .filter(|v| !self.tracks.get(&v.path).is_some_and(|t| t.background) && !self.is_deck_voice(v.voice))
             .map(|v| TimerVoice { duration_s: v.duration_s, position_s: v.position_s, looping: v.looping, background: false })
             .collect();
         let remaining = timer::remaining_seconds(&timer_voices);

@@ -18,6 +18,8 @@ pub const TOGGLE_MIXER: &str = "toggle_mixer";
 pub const UI_IDS: [&str; 4] = [ADD_PAD, ADD_BACKGROUND_PAD, IMPORT_AUDIO, TOGGLE_MIXER];
 
 pub const TIMER: &str = "timer_window";
+pub const BROADCAST: &str = "broadcast_window";
+pub const DECKS: &str = "decks_window";
 pub const FULLSCREEN: &str = "fullscreen";
 pub const NEXT_BANK: &str = "next_bank";
 pub const PREV_BANK: &str = "prev_bank";
@@ -39,6 +41,8 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let view = SubmenuBuilder::new(app, "View")
         .text(TOGGLE_MIXER, "Show/Hide Mixer")
         .text(TIMER, "Timer Window")
+        .text(BROADCAST, "Broadcast")
+        .text(DECKS, "Decks")
         .text(FULLSCREEN, "Toggle Full Screen")
         .separator()
         .items(&[&prev, &next])
@@ -70,6 +74,12 @@ pub fn on_event<R: Runtime>(app: &AppHandle<R>, e: MenuEvent) {
         TIMER => {
             if let Err(e) = windows::open_timer(app) {
                 tracing::warn!(error = %e, "cannot open the timer window");
+            }
+        }
+        BROADCAST | DECKS => {
+            let name = if id == BROADCAST { windows::BROADCAST } else { windows::DECKS };
+            if let Err(e) = windows::open_window(app, name) {
+                tracing::warn!(error = %e, "cannot open the {name} window");
             }
         }
         FULLSCREEN => {
