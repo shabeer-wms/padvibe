@@ -1,7 +1,7 @@
 use padvibe_lib::audio::cache::StreamInfo;
 use padvibe_lib::audio::decode::Decoded;
 use padvibe_lib::audio::mixer::Source;
-use padvibe_lib::audio::source::CachedSource;
+use padvibe_lib::audio::source::{CachedSource, Region};
 use padvibe_lib::audio::stream_source::StreamSource;
 use std::path::Path;
 use std::sync::Arc;
@@ -298,4 +298,73 @@ fn newer_seek_preempts_an_in_flight_skip() {
 
 fn scaled_total(info: &StreamInfo, device_rate: u32) -> usize {
     (info.frames as u64 * device_rate as u64 / info.sample_rate as u64) as usize
+}
+
+// ---- trim regions ----
+
+#[test]
+fn region_over_cached_source_reads_only_the_trim_with_absolute_cursor() {
+    let inner = CachedSource::new(decoded(1, 8000, 100, |i, _| i as f32), 8000);
+    let mut s = Region::new(Box::new(inner), 10, Some(20));
+    assert_eq!((s.cursor_frames(), s.total_frames(), s.channels()), (10, 20, 1));
+    let mut buf = [0.0; 15];
+    assert_eq!(s.read(&mut buf, 15), 10, "ends exactly at the region end");
+    assert_eq!(&buf[..10], &[10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0]);
+    assert_eq!(s.read(&mut buf, 15), 0);
+    assert_eq!(s.cursor_frames(), 20);
+    s.seek(0);
+    assert_eq!(s.cursor_frames(), 10, "seeks clamp to the region start");
+    s.seek(usize::MAX);
+    assert_eq!(s.cursor_frames(), 20, "and to its end");
+    s.seek(15);
+    assert_eq!(s.read(&mut buf, 15), 5);
+    assert_eq!(buf[0], 15.0);
+    // No end: the file's end; an end past the file or before the start is clamped.
+    let all = Region::new(Box::new(CachedSource::new(decoded(1, 8000, 100, |i, _| i as f32), 8000)), 30, None);
+    assert_eq!((all.cursor_frames(), all.total_frames()), (30, 100));
+    let past = Region::new(Box::new(CachedSource::new(decoded(1, 8000, 100, |i, _| i as f32), 8000)), 30, Some(500));
+    assert_eq!(past.total_frames(), 100);
+    let mut empty = Region::new(Box::new(CachedSource::new(decoded(1, 8000, 100, |i, _| i as f32), 8000)), 30, Some(10));
+    assert_eq!((empty.cursor_frames(), empty.total_frames()), (30, 30));
+    assert_eq!(empty.read(&mut buf, 15), 0);
+}
+
+#[test]
+fn region_over_stream_ends_exactly_and_underrun_is_not_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = Box::new(StreamSource::open_paused(ramp_wav(dir.path(), 8000, 8000), 8000, 1024).unwrap());
+    // The boxed stream does not move; this lets the test resume its decoder through the region.
+    let ctl: *const StreamSource = &*inner;
+    let mut s = Region::new(inner, 1000, Some(3000));
+    assert_eq!((s.cursor_frames(), s.total_frames()), (1000, 3000));
+    // Decoder paused: a short read before the region end is an underrun (cursor < total).
+    assert_eq!(s.read(&mut [0.0; 64], 64), 0);
+    assert!(s.cursor_frames() < s.total_frames());
+    unsafe { (*ctl).resume() };
+    let (mut all, mut buf) = (Vec::new(), [0.0; 256]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let n = s.read(&mut buf, 256);
+        all.extend_from_slice(&buf[..n]);
+        if n == 0 && s.cursor_frames() >= s.total_frames() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never ended: {}", s.cursor_frames());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(all, ramp_samples(1000, 3000));
+    assert_eq!(s.cursor_frames(), 3000);
+    // Loop rewind inside the region.
+    s.seek(0);
+    assert_eq!(s.cursor_frames(), 1000);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let n = loop {
+        let n = s.read(&mut buf, 256);
+        if n > 0 {
+            break n;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(&buf[..n], &ramp_samples(1000, 1000 + n)[..]);
 }

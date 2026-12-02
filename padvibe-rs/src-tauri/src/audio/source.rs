@@ -159,3 +159,52 @@ impl Source for CachedSource {
         self.channels
     }
 }
+
+/// Plays the trim region `[start, end)` of another source. The cursor stays in absolute frames
+/// of the file; `total_frames` is the region end, so the mixer's "end only when cursor >= total"
+/// (and a stream's underrun) apply to the region; seeks clamp into it, so the mixer's loop
+/// rewind (`seek(0)`) lands on `start`. `end: None` follows the inner source's (possibly
+/// shrinking, for a stream) end.
+pub struct Region {
+    inner: Box<dyn Source>,
+    start: usize,
+    end: usize,
+}
+
+impl Region {
+    /// Seeks the inner source to `start`. Allocation-free afterwards.
+    pub fn new(mut inner: Box<dyn Source>, start: usize, end: Option<usize>) -> Region {
+        let start = start.min(inner.total_frames());
+        let end = end.unwrap_or(usize::MAX).max(start);
+        if inner.cursor_frames() != start {
+            inner.seek(start);
+        }
+        Region { inner, start, end }
+    }
+}
+
+impl Source for Region {
+    fn read(&mut self, dst: &mut [f32], frames: usize) -> usize {
+        let n = frames.min(self.total_frames().saturating_sub(self.inner.cursor_frames()));
+        if n == 0 {
+            return 0;
+        }
+        self.inner.read(dst, n)
+    }
+
+    fn cursor_frames(&self) -> usize {
+        self.inner.cursor_frames()
+    }
+
+    fn seek(&mut self, frame: usize) {
+        self.inner.seek(frame.max(self.start).min(self.total_frames()));
+    }
+
+    fn total_frames(&self) -> usize {
+        self.end.min(self.inner.total_frames())
+    }
+
+    fn channels(&self) -> usize {
+        self.inner.channels()
+    }
+}
