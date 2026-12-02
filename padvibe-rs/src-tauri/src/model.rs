@@ -30,6 +30,76 @@ impl FilterType {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlayMode {
+    #[default]
+    Toggle,
+    Restart,
+    Stop,
+    Ignore,
+    Hold,
+}
+
+impl PlayMode {
+    /// Unknown strings fall back to `Toggle`.
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "restart" => Self::Restart,
+            "stop" => Self::Stop,
+            "ignore" => Self::Ignore,
+            "hold" => Self::Hold,
+            _ => Self::Toggle,
+        }
+    }
+
+    pub fn as_db(self) -> &'static str {
+        match self {
+            Self::Toggle => "toggle",
+            Self::Restart => "restart",
+            Self::Stop => "stop",
+            Self::Ignore => "ignore",
+            Self::Hold => "hold",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PadKind {
+    #[default]
+    #[serde(rename = "sample")]
+    Sample,
+    #[serde(rename = "stopAll")]
+    StopAll,
+}
+
+impl PadKind {
+    /// Unknown strings fall back to `Sample`.
+    pub fn from_db(s: &str) -> Self {
+        if s == "stopAll" { Self::StopAll } else { Self::Sample }
+    }
+
+    pub fn as_db(self) -> &'static str {
+        match self {
+            Self::Sample => "sample",
+            Self::StopAll => "stopAll",
+        }
+    }
+}
+
+pub const MAX_FADE_MS: u32 = 10_000;
+
+/// How `move_pad` treats the target pad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PadMoveMode {
+    /// Into an empty pad (no file, default `Pad <n>` name); into an occupied one it swaps.
+    Move,
+    Swap,
+    /// Duplicates the pad (sharing its library file) without its shortcut and MIDI trigger.
+    Copy,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Pad {
@@ -47,6 +117,17 @@ pub struct Pad {
     pub output_channels: Option<Vec<u32>>,
     pub filter_type: FilterType,
     pub filter_frequency: f64,
+    pub play_mode: PlayMode,
+    pub fade_in_ms: u32,
+    pub fade_out_ms: u32,
+    /// 1..=8
+    pub choke_group: Option<u8>,
+    pub kind: PadKind,
+    /// Seconds, >= 0.
+    pub trim_start: f64,
+    /// Seconds; always > `trim_start` when set.
+    pub trim_end: Option<f64>,
+    pub follow_next: bool,
 }
 
 impl Default for Pad {
@@ -66,11 +147,31 @@ impl Default for Pad {
             output_channels: None,
             filter_type: FilterType::None,
             filter_frequency: 20000.0,
+            play_mode: PlayMode::Toggle,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            choke_group: None,
+            kind: PadKind::Sample,
+            trim_start: 0.0,
+            trim_end: None,
+            follow_next: false,
         }
     }
 }
 
 impl Pad {
+    /// Puts the pad-feature fields in range (fades 0..=10000, choke 1..=8, trim_start >= 0,
+    /// trim_end > trim_start). Used on load and by the setters.
+    pub fn normalize_features(&mut self) {
+        self.fade_in_ms = self.fade_in_ms.min(MAX_FADE_MS);
+        self.fade_out_ms = self.fade_out_ms.min(MAX_FADE_MS);
+        self.choke_group = self.choke_group.filter(|g| (1..=8).contains(g));
+        if !(self.trim_start.is_finite() && self.trim_start > 0.0) {
+            self.trim_start = 0.0;
+        }
+        self.trim_end = self.trim_end.filter(|e| e.is_finite() && *e > self.trim_start);
+    }
+
     /// The `n`th pad of a new group (`Pad n`).
     pub fn empty(n: usize) -> Pad {
         Pad { name: format!("Pad {n}"), ..Pad::default() }
@@ -132,6 +233,8 @@ pub struct Settings {
     pub grid_columns: u8,
     pub theme_mode: ThemeMode,
     pub midi_device_name: Option<String>,
+    pub pad_remaining: bool,
+    pub global_hotkeys: bool,
 }
 
 impl Default for Settings {
@@ -144,6 +247,8 @@ impl Default for Settings {
             grid_columns: 5,
             theme_mode: ThemeMode::System,
             midi_device_name: None,
+            pad_remaining: true,
+            global_hotkeys: false,
         }
     }
 }

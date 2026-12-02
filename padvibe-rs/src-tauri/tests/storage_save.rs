@@ -1,4 +1,4 @@
-use padvibe_lib::model::{Fader, FilterType, Pad, PadGroup, Settings, ThemeMode};
+use padvibe_lib::model::{Fader, FilterType, Pad, PadGroup, PadKind, PlayMode, Settings, ThemeMode};
 use padvibe_lib::storage::Storage;
 use rusqlite::Connection;
 
@@ -89,6 +89,14 @@ fn pad_roundtrip_keeps_every_field() {
         output_channels: Some(vec![0, 1]),
         filter_type: FilterType::LowPass,
         filter_frequency: 4200.0,
+        play_mode: PlayMode::Restart,
+        fade_in_ms: 250,
+        fade_out_ms: 750,
+        choke_group: Some(4),
+        kind: PadKind::Sample,
+        trim_start: 0.5,
+        trim_end: Some(2.5),
+        follow_next: true,
     };
     let mut g = group("g", 2);
     g.pads[1] = pad.clone();
@@ -127,6 +135,8 @@ fn settings_roundtrip_keeps_flutter_formats() {
         grid_columns: 8,
         theme_mode: ThemeMode::Dark,
         midi_device_name: Some("Launchpad".into()),
+        pad_remaining: false,
+        global_hotkeys: true,
     };
     storage.save_settings(&s).unwrap();
     assert_eq!(storage.load_settings().unwrap(), s);

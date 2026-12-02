@@ -1,0 +1,59 @@
+{
+  "banks": [
+    {
+      "id": "default",
+      "name": "Default",
+      "pads": [
+        {
+          "name": "Pad 1",
+          "path": "/music/a.wav",
+          "color": 4289773253,
+          "isLooping": false,
+          "keyboardShortcut": "Q",
+          "midiNote": 10060,
+          "volume": 1.0,
+          "isBackground": false,
+          "faderId": null,
+          "deviceName": null,
+          "outputChannels": null,
+          "filterType": "none",
+          "filterFrequency": 20000.0,
+          "playMode": "toggle",
+          "fadeInMs": 0,
+          "fadeOutMs": 0,
+          "chokeGroup": null,
+          "kind": "sample",
+          "trimStart": 0.0,
+          "trimEnd": null,
+          "followNext": false,
+          "state": "stopped",
+          "positionSeconds": 0.0,
+          "durationSeconds": 0.0
+        }
+      ]
+    }
+  ],
+  "activeBank": 0,
+  "faders": [{ "id": "f1", "name": "Music", "volume": 0.8, "midiCc": 7 }],
+  "settings": {
+    "selectedAudioDeviceName": null,
+    "remoteEndpointUrl": "",
+    "webhookIntervalMs": 1000,
+    "gridColumns": 5,
+    "themeMode": "system",
+    "midiDeviceName": null,
+    "bufferFrames": 256,
+    "padRemaining": true,
+    "globalHotkeys": false
+  },
+  "masterVolume": 1.0,
+  "audioDevices": [{ "id": 0, "name": "Null Output", "channels": 2, "isDefault": true, "isSelected": true }],
+  "midiDevices": [{ "name": "Pad", "connected": true }],
+  "engine": { "status": "ready", "message": null, "sampleRate": null, "deviceName": "Null Output" },
+  "http": { "kind": "running" },
+  "timerSocket": { "kind": "unavailable", "reason": "port in use" },
+  "localIp": "192.168.1.2",
+  "logPath": "/tmp/logs",
+  "learning": false,
+  "startupError": "boom"
+}

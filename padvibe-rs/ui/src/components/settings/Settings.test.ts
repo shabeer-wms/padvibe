@@ -31,7 +31,7 @@ const snap = (over: Partial<StateSnapshot> = {}): StateSnapshot => ({
   activeBank: 0, faders: [], masterVolume: 1,
   settings: {
     selectedAudioDeviceName: 'Scarlett', remoteEndpointUrl: '', webhookIntervalMs: 1000, gridColumns: 5,
-    themeMode: 'dark', midiDeviceName: null, bufferFrames: 256,
+    themeMode: 'dark', midiDeviceName: null, bufferFrames: 256, padRemaining: true, globalHotkeys: false,
   },
   audioDevices: [
     { id: 0, name: 'Scarlett', channels: 2, isDefault: true, isSelected: true },

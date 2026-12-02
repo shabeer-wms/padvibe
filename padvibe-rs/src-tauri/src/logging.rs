@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -10,6 +10,8 @@ const HEARTBEAT: Duration = Duration::from_secs(60);
 /// Keep alive for the life of the app; dropping it stops the heartbeat.
 pub struct Guard {
     _stop_heartbeat: Sender<()>,
+    /// This launch's log file; None when it could not be created (logging went to stderr).
+    pub path: Option<PathBuf>,
 }
 
 /// Epoch-ms suffix of `padvibe_<n>.log`, or None for any other file name.
@@ -32,32 +34,35 @@ fn prune(dir: &Path, keep: usize) {
 }
 
 /// Start the per-launch log `padvibe_<epoch_ms>.log` in `logs_dir`, keeping the newest `keep`.
-/// Every line goes straight to the file (no buffering), so a crash loses nothing.
+/// Every line goes straight to the file (no buffering), so a crash loses nothing. When the file
+/// cannot be created the log goes to stderr and the app keeps running.
 pub fn init(logs_dir: &Path, keep: usize) -> Guard {
     let _ = fs::create_dir_all(logs_dir);
     prune(logs_dir, keep);
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    let file: Arc<File> = Arc::new(
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(logs_dir.join(format!("padvibe_{ms}.log")))
-            .expect("cannot open log file"),
-    );
+    let path = logs_dir.join(format!("padvibe_{ms}.log"));
+    let file: Option<Arc<File>> = match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(f) => Some(Arc::new(f)),
+        Err(e) => {
+            eprintln!("PadVibe: cannot open log file {}: {e}; logging to stderr", path.display());
+            None
+        }
+    };
 
     // try_init: a second init in one process (tests) keeps the first subscriber.
-    let _ = tracing_subscriber::fmt()
-        .with_writer(file.clone())
-        .with_ansi(false)
-        .try_init();
+    let _ = match &file {
+        Some(f) => tracing_subscriber::fmt().with_writer(f.clone()).with_ansi(false).try_init(),
+        None => tracing_subscriber::fmt().with_writer(std::io::stderr).with_ansi(false).try_init(),
+    };
 
-    let previous = std::panic::take_hook();
-    let panic_file = file.clone();
-    std::panic::set_hook(Box::new(move |info| {
-        let backtrace = std::backtrace::Backtrace::force_capture();
-        let _ = writeln!(&*panic_file, "PANIC {info}\nstack backtrace:\n{backtrace}");
-        previous(info);
-    }));
+    if let Some(panic_file) = file.clone() {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let backtrace = std::backtrace::Backtrace::force_capture();
+            let _ = writeln!(&*panic_file, "PANIC {info}\nstack backtrace:\n{backtrace}");
+            previous(info);
+        }));
+    }
 
     // ponytail: heartbeat only says it is alive; memory/engine/API stats arrive with those tasks.
     let (stop, rx) = mpsc::channel::<()>();
@@ -67,7 +72,7 @@ pub fn init(logs_dir: &Path, keep: usize) -> Guard {
         }
     });
     tracing::info!("PadVibe {} started", env!("CARGO_PKG_VERSION"));
-    Guard { _stop_heartbeat: stop }
+    Guard { _stop_heartbeat: stop, path: file.map(|_| path) }
 }
 
 #[cfg(test)]
@@ -96,6 +101,18 @@ mod tests {
         assert!(!names.contains(&"padvibe_6.log".to_string()));
         assert!(names.contains(&"padvibe_7.log".to_string()));
         assert!(names.contains(&"padvibe_35.log".to_string()));
+    }
+
+    #[test]
+    fn unwritable_dir_falls_back_without_panicking() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        // A plain file where the logs directory should be: nothing can be created inside it.
+        let blocked = dir.path().join("logs");
+        fs::write(&blocked, "not a directory").unwrap();
+        let guard = init(&blocked, 30);
+        assert_eq!(guard.path, None);
+        tracing::info!("still logging");
     }
 
     #[test]

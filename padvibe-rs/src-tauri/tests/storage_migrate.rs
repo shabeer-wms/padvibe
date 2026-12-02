@@ -69,7 +69,7 @@ fn pad_devices_reset_on_upgrade() {
     assert!(kick.is_looping && kick.is_background);
     assert_eq!(kick.keyboard_shortcut.as_deref(), Some("K"));
     assert_eq!(kick.midi_note, Some(10036));
-    assert_eq!(kick.volume, 0.5);
+    assert!((kick.volume - 0.5f64.cbrt()).abs() < 1e-9); // fixture 0.5 linear -> position (Task 3b)
     assert_eq!(kick.fader_id.as_deref(), Some("f1"));
     assert_eq!(kick.filter_type, FilterType::LowPass);
     assert_eq!(kick.filter_frequency, 800.0);
@@ -99,7 +99,8 @@ fn null_and_invalid_columns_use_defaults() {
 
     let faders = storage.load_faders().unwrap();
     assert_eq!(faders.len(), 1);
-    assert_eq!((faders[0].id.as_str(), faders[0].volume, faders[0].midi_cc), ("f1", 0.5, Some(7)));
+    assert_eq!((faders[0].id.as_str(), faders[0].midi_cc), ("f1", Some(7)));
+    assert!((faders[0].volume - 0.5f64.cbrt()).abs() < 1e-9); // fixture 0.5 linear -> position (Task 3b)
 
     let s = storage.load_settings().unwrap();
     assert_eq!(s.grid_columns, 6);
@@ -168,7 +169,7 @@ fn legacy_pads_json_imported_only_when_empty() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].pads[0].name, "Snare");
     assert!(groups[0].pads[0].is_looping);
-    assert_eq!(groups[0].pads[0].volume, 0.25);
+    assert!((groups[0].pads[0].volume - 0.6299605249474366).abs() < 1e-9); // 0.25 linear -> position
     assert_eq!(groups[0].pads[0].device_id, None);
     assert_eq!(groups[0].pads[1].name, "Pad");
     let s = storage.load_settings().unwrap();
@@ -199,6 +200,19 @@ fn legacy_pads_json_imported_only_when_empty() {
     assert!(storage.load_groups().unwrap().is_empty());
 }
 
+#[test]
+fn legacy_pads_json_unity_and_silence_keep_their_positions() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("pads.json"),
+        r#"{"pads":[{"name":"Full","volume":1.0},{"name":"Mute","volume":0.0},{"name":"Hot","volume":3.0},{"name":"Neg","volume":-1.0},{"name":"Default"}]}"#,
+    )
+    .unwrap();
+    let (storage, _) = Storage::open(dir.path()).unwrap();
+    let vols: Vec<f64> = storage.load_groups().unwrap()[0].pads.iter().map(|p| p.volume).collect();
+    assert_eq!(vols, [1.0, 0.0, 1.0, 0.0, 1.0]);
+}
+
 #[cfg(unix)]
 #[test]
 fn read_only_folder_reports_io_error() {
@@ -210,4 +224,87 @@ fn read_only_folder_reports_io_error() {
     let result = Storage::open(&sub);
     fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(result, Err(StorageError::Io(_)) | Err(StorageError::Sqlite(_))));
+}
+
+const CBRT_HALF: f64 = 0.7937005259840998;
+
+fn set_v1_volumes(db: &std::path::Path, sql: &str) {
+    Connection::open(db).unwrap().execute_batch(sql).unwrap();
+}
+
+#[test]
+fn migration_converts_linear_volume_to_fader_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_v1(dir.path());
+    set_v1_volumes(
+        &db,
+        "UPDATE pads SET volume = 0.125 WHERE name = 'Rain';
+         UPDATE pads SET volume = 1.0 WHERE name = 'Kick';
+         UPDATE pads SET volume = 0.0 WHERE name = 'Bad Json';
+         UPDATE faders SET volume = 0.5 WHERE id = 'f1';
+         INSERT INTO faders (id, name, volume) VALUES ('f2', 'Quarter', 0.125);",
+    );
+    let (storage, _) = Storage::open(dir.path()).unwrap();
+    let groups = storage.load_groups().unwrap();
+    let v = |g: usize, i: usize| groups[g].pads[i].volume;
+    assert!((v(1, 0) - 0.5).abs() < 1e-9);
+    assert!((v(0, 0) - 1.0).abs() < 1e-9);
+    assert_eq!(v(0, 2), 0.0);
+    let faders = storage.load_faders().unwrap();
+    assert!((faders.iter().find(|f| f.id == "f1").unwrap().volume - CBRT_HALF).abs() < 1e-9);
+    assert!((faders.iter().find(|f| f.id == "f2").unwrap().volume - 0.5).abs() < 1e-9);
+}
+
+#[test]
+fn migration_clamps_invalid_volumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_v1(dir.path());
+    set_v1_volumes(
+        &db,
+        "UPDATE pads SET volume = -0.5 WHERE name = 'Kick';
+         UPDATE pads SET volume = 2.0 WHERE name = 'Rain';
+         UPDATE faders SET volume = -3 WHERE id = 'f1';
+         INSERT INTO faders (id, name, volume) VALUES ('hot', 'Hot', 8.0);
+         INSERT INTO faders (id, name, volume) VALUES ('nul', 'Null', NULL);",
+    );
+    let (storage, _) = Storage::open(dir.path()).unwrap();
+    let groups = storage.load_groups().unwrap();
+    assert_eq!(groups[0].pads[0].volume, 0.0);
+    assert_eq!(groups[1].pads[0].volume, 1.0);
+    assert_eq!(groups[0].pads[1].volume, 1.0); // NULL stays NULL -> loader default
+    let faders = storage.load_faders().unwrap();
+    let vol = |id: &str| faders.iter().find(|f| f.id == id).unwrap().volume;
+    assert_eq!((vol("f1"), vol("hot"), vol("nul")), (0.0, 1.0, 1.0));
+    let raw: Option<f64> = Connection::open(dir.path().join("padvibe.db"))
+        .unwrap()
+        .query_row("SELECT volume FROM pads WHERE name = 'Null Pad'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(raw, None);
+}
+
+#[test]
+fn second_open_does_not_convert_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_v1(dir.path());
+    set_v1_volumes(&db, "UPDATE pads SET volume = 0.125 WHERE name = 'Rain'");
+    let original = fs::read(&db).unwrap();
+    let volumes = |s: &Storage| {
+        let pads: Vec<f64> = s.load_groups().unwrap().iter().flat_map(|g| g.pads.iter().map(|p| p.volume)).collect();
+        (pads, s.load_faders().unwrap().iter().map(|f| f.volume).collect::<Vec<_>>())
+    };
+    let (first, _) = Storage::open(dir.path()).unwrap();
+    let after_first = volumes(&first);
+    assert!((first.load_groups().unwrap()[1].pads[0].volume - 0.5).abs() < 1e-9); // Rain 0.125 -> 0.5
+    drop(first);
+    let (second, report) = Storage::open(dir.path()).unwrap();
+    assert_eq!(report.migrated_from, None);
+    assert_eq!(volumes(&second), after_first);
+    // the backup keeps the original, unconverted bytes (and thus the 0.125 linear value)
+    let bak = dir.path().join("padvibe.db.v1.bak");
+    assert_eq!(fs::read(&bak).unwrap(), original);
+    let linear: f64 = Connection::open(bak)
+        .unwrap()
+        .query_row("SELECT volume FROM pads WHERE name = 'Rain'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(linear, 0.125);
 }

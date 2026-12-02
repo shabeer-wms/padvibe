@@ -1,0 +1,181 @@
+//! Real output devices through cpal, one host API per platform (cpal's default host with no
+//! optional features: CoreAudio, WASAPI, ALSA).
+//!
+//! A cpal stream is not `Send` on every platform and closing one can block, so each stream lives
+//! on its own thread: `open` waits for that thread to build and start it, and dropping the sink
+//! tells the thread to close the stream and WAITS until it has. The engine drops sinks on helper
+//! threads with a deadline, so a close that hangs is measured there (`Wedged`, device blocked)
+//! and a reopen of the same device never overlaps the native close.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+use std::thread;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{BufferSize, ErrorKind, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfig};
+use crossbeam_channel::{bounded, Receiver, Sender};
+
+use super::sink::{DeviceInfo, OutputSink, RenderFn, SinkError, SinkFactory};
+
+/// Frames rendered per pass for integer devices (the callback converts from this f32 scratch).
+const SCRATCH_FRAMES: usize = 4096;
+
+/// Every call builds a fresh host, so `rebuild` has nothing to drop.
+#[derive(Default)]
+pub struct CpalSinkFactory;
+
+fn device_name(d: &cpal::Device) -> String {
+    d.description().map(|x| x.name().to_string()).unwrap_or_else(|_| d.to_string())
+}
+
+fn find_output(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
+    host.output_devices().ok()?.find(|d| device_name(d) == name)
+}
+
+impl SinkFactory for CpalSinkFactory {
+    fn list(&self) -> Vec<DeviceInfo> {
+        let host = cpal::default_host();
+        let default = host.default_output_device().map(|d| device_name(&d));
+        let Ok(devices) = host.output_devices() else {
+            return Vec::new();
+        };
+        devices
+            .map(|d| {
+                let name = device_name(&d);
+                let channels = d
+                    .supported_output_configs()
+                    .ok()
+                    .and_then(|c| c.map(|c| c.channels()).max())
+                    .or_else(|| d.default_output_config().ok().map(|c| c.channels()))
+                    .unwrap_or(2);
+                DeviceInfo { id: 0, is_default: default.as_ref() == Some(&name), name, host_api: host.id().name().into(), channels }
+            })
+            .collect()
+    }
+
+    fn default_name(&self) -> Option<String> {
+        cpal::default_host().default_output_device().map(|d| device_name(&d))
+    }
+
+    fn open(&self, name: &str, buffer_frames: u32, channels: Option<u16>, render: RenderFn) -> Result<Box<dyn OutputSink>, SinkError> {
+        let (ready_tx, ready_rx) = bounded(1);
+        let (close_tx, close_rx) = bounded::<()>(0);
+        let (done_tx, done_rx) = bounded::<()>(0);
+        let failed = Arc::new(AtomicBool::new(false));
+        let (n, lost) = (name.to_string(), failed.clone());
+        thread::Builder::new()
+            .name(format!("padvibe-stream-{name}"))
+            .spawn(move || {
+                let _done = done_tx; // dropped after the stream, even on a panic: releases `CpalSink::drop`
+                match start_stream(&n, buffer_frames, channels, render, lost) {
+                    Ok((stream, rate, ch)) => {
+                        let _ = ready_tx.send(Ok((rate, ch)));
+                        let _ = close_rx.recv(); // until the sink is dropped
+                        drop(stream);
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|e| SinkError::Open(format!("cannot start a stream thread: {e}")))?;
+        let (rate, ch) = ready_rx.recv().map_err(|_| SinkError::Open("stream thread ended".into()))??;
+        Ok(Box::new(CpalSink { name: name.into(), rate, channels: ch, failed, close: Some(close_tx), done: done_rx }))
+    }
+}
+
+/// The device's default config, or one with `channels` at the default rate when it has one.
+fn pick_config(device: &cpal::Device, channels: Option<u16>) -> Result<SupportedStreamConfig, SinkError> {
+    let default = device.default_output_config().map_err(|e| SinkError::Open(e.to_string()))?;
+    let Some(want) = channels.filter(|c| *c != default.channels()) else {
+        return Ok(default);
+    };
+    let rate = default.sample_rate();
+    let same_format = |c: &cpal::SupportedStreamConfigRange| c.channels() == want && c.sample_format() == default.sample_format();
+    let found = device.supported_output_configs().ok().and_then(|mut all| all.find(|c| same_format(c) && c.contains_rate(rate)));
+    Ok(found.map(|c| c.with_sample_rate(rate)).unwrap_or(default))
+}
+
+fn start_stream(name: &str, buffer_frames: u32, channels: Option<u16>, mut render: RenderFn, lost: Arc<AtomicBool>) -> Result<(cpal::Stream, u32, u16), SinkError> {
+    let host = cpal::default_host();
+    let device = find_output(&host, name).ok_or_else(|| SinkError::NotFound(name.into()))?;
+    let supported = pick_config(&device, channels)?;
+    let fixed = matches!(supported.buffer_size(), SupportedBufferSize::Range { min, max } if (*min..=*max).contains(&buffer_frames));
+    let config = StreamConfig {
+        channels: supported.channels(),
+        sample_rate: supported.sample_rate(),
+        buffer_size: if fixed { BufferSize::Fixed(buffer_frames) } else { BufferSize::Default },
+    };
+    let on_error = move |e: cpal::Error| {
+        // Only atomics here: this may run on a device thread.
+        if matches!(e.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated) {
+            lost.store(true, Relaxed);
+        }
+    };
+    let ch = config.channels as usize;
+    let mut scratch = vec![0.0f32; SCRATCH_FRAMES * ch]; // owned by the callback; never resized
+    let built = match supported.sample_format() {
+        SampleFormat::F32 => device.build_output_stream(config, move |out: &mut [f32], _: &_| render(out), on_error, None),
+        SampleFormat::I16 => device.build_output_stream(
+            config,
+            move |out: &mut [i16], _: &_| render_converted(&mut render, &mut scratch, out, |s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16),
+            on_error,
+            None,
+        ),
+        SampleFormat::U16 => device.build_output_stream(
+            config,
+            move |out: &mut [u16], _: &_| render_converted(&mut render, &mut scratch, out, |s| ((s.clamp(-1.0, 1.0) + 1.0) * 32767.5) as u16),
+            on_error,
+            None,
+        ),
+        other => return Err(SinkError::Open(format!("unsupported sample format {other}"))),
+    };
+    let stream = built.map_err(|e| SinkError::Open(e.to_string()))?;
+    stream.play().map_err(|e| SinkError::Open(e.to_string()))?;
+    Ok((stream, config.sample_rate, config.channels))
+}
+
+/// Renders into the f32 scratch in passes and converts into `out`. No allocation.
+fn render_converted<T>(render: &mut RenderFn, scratch: &mut [f32], out: &mut [T], convert: impl Fn(f32) -> T) {
+    for chunk in out.chunks_mut(scratch.len()) {
+        let block = &mut scratch[..chunk.len()];
+        render(block);
+        for (o, s) in chunk.iter_mut().zip(block.iter()) {
+            *o = convert(*s);
+        }
+    }
+}
+
+struct CpalSink {
+    name: String,
+    rate: u32,
+    channels: u16,
+    failed: Arc<AtomicBool>,
+    /// Dropping it tells the stream thread to close the stream.
+    close: Option<Sender<()>>,
+    /// Disconnects once the stream thread has closed the stream.
+    done: Receiver<()>,
+}
+
+impl Drop for CpalSink {
+    /// Blocks until the native stream is closed: call it on a helper thread, never the engine's.
+    fn drop(&mut self) {
+        drop(self.close.take());
+        let _ = self.done.recv();
+    }
+}
+
+impl OutputSink for CpalSink {
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+    fn failed(&self) -> bool {
+        self.failed.load(Relaxed)
+    }
+}

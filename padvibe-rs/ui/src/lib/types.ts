@@ -3,6 +3,8 @@
 
 export type PadState = 'empty' | 'stopped' | 'starting' | 'playing' | 'paused';
 export type FilterType = 'none' | 'lowpass' | 'highpass';
+export type PlayMode = 'toggle' | 'restart' | 'stop' | 'ignore' | 'hold';
+export type PadKind = 'sample' | 'stopAll';
 
 export interface PadView {
   name: string;
@@ -18,6 +20,14 @@ export interface PadView {
   outputChannels: number[] | null;
   filterType: FilterType;
   filterFrequency: number;
+  playMode: PlayMode;
+  fadeInMs: number;
+  fadeOutMs: number;
+  chokeGroup: number | null;
+  kind: PadKind;
+  trimStart: number;
+  trimEnd: number | null;
+  followNext: boolean;
   state: PadState;
   positionSeconds: number;
   durationSeconds: number;
@@ -44,6 +54,8 @@ export interface SettingsView {
   themeMode: 'system' | 'light' | 'dark';
   midiDeviceName: string | null;
   bufferFrames: number;
+  padRemaining: boolean;
+  globalHotkeys: boolean;
 }
 
 export interface AudioDeviceView {

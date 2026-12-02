@@ -157,3 +157,23 @@ fn relocate_finds_basename() {
     assert_eq!(lib.relocate(Path::new("/old/machine/snare.ogg")), Some(copy));
     assert_eq!(lib.relocate(Path::new("/old/machine/other.ogg")), None);
 }
+
+#[cfg(unix)]
+#[test]
+fn remove_deletes_the_normalized_path_not_the_symlink_target() {
+    let (_root, lib, originals) = setup();
+    // `<lib>/link -> originals/sub`, so the raw `<lib>/link/../x.wav` is `originals/x.wav` on disk
+    // while its lexical form (the one checked) is `<lib>/x.wav`.
+    let sub = originals.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&lib.dir).unwrap();
+    std::os::unix::fs::symlink(&sub, lib.dir.join("link")).unwrap();
+    let inside = lib.dir.join("x.wav");
+    let outside = originals.join("x.wav");
+    write(&inside, b"lib");
+    write(&outside, b"user");
+
+    assert!(lib.remove_if_unreferenced(&lib.dir.join("link").join("..").join("x.wav"), &HashSet::new()).unwrap());
+    assert!(!inside.exists(), "the library copy is the one deleted");
+    assert_eq!(fs::read(&outside).unwrap(), b"user", "a file outside the library is never deleted");
+}
