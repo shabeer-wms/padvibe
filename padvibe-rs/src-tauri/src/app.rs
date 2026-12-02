@@ -213,6 +213,9 @@ pub fn run() {
             core.with(|c| {
                 c.set_local_ip(local_ipv4());
                 c.set_log_path(log.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
+                if let Ok(music) = app.path().audio_dir() {
+                    c.set_music_dir(music);
+                }
             })?;
             app.manage(hotkeys::Hotkeys::default());
             {

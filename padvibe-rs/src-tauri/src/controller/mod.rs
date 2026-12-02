@@ -37,12 +37,14 @@ mod midi;
 mod outputs;
 mod pads;
 mod playback;
+mod record;
 mod settings;
 
 pub use broadcast::{BroadcastView, InputArg, InputDeviceView, InputView, Keychain, LogEntry, MemorySecrets, SecretStore, StereoLevel, StreamProfileView};
 pub use decks::{deck_gain, DeckLevel, DeckView, DecksView};
 pub use library::is_supported_audio;
 pub use outputs::stored_sample_rate;
+pub use record::RecordView;
 pub use settings::{apply_stored_audio_host, stored_buffer_frames};
 
 /// A start the engine has not confirmed by then is cancelled.
@@ -211,6 +213,7 @@ pub struct Controller {
     buffer_frames: u32,
     audio_host: String,
     outputs: outputs::Outputs,
+    record: record::Record,
     /// Master levels of the latest engine snapshot.
     levels: LevelsSnapshot,
 
@@ -277,6 +280,7 @@ impl Controller {
         let buffer_frames = settings::stored_buffer_frames(&storage);
         let audio_host = settings::stored_audio_host(&storage);
         let outputs = outputs::Outputs::load(&storage);
+        let record = record::Record::load(&storage);
         let decks = decks::Decks::load(&storage)?;
         let broadcast = broadcast::Broadcast::load(&storage, clock.clone())?;
         let mut ctl = Controller {
@@ -293,6 +297,7 @@ impl Controller {
             buffer_frames,
             audio_host,
             outputs,
+            record,
             levels: LevelsSnapshot::default(),
             tracks: HashMap::new(),
             voices: Vec::new(),

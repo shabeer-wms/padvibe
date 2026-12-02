@@ -6,6 +6,7 @@
 
 mod encode;
 mod icecast;
+pub mod record;
 
 use std::future::Future;
 use std::pin::Pin;

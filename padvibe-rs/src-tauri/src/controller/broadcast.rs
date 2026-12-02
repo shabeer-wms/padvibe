@@ -10,6 +10,7 @@ use crossbeam_channel::{unbounded, Sender};
 use serde::{Deserialize, Serialize};
 
 use super::*;
+use super::record::RecordView;
 use crate::audio::engine::InputInfo;
 use crate::audio::program::InputConfig;
 use crate::storage::broadcast::{InputRow, ProfileFormat, ProfileKind, ProfileRow, StreamProfile};
@@ -148,6 +149,7 @@ pub struct BroadcastView {
     pub buffer_ms: f64,
     /// The last 200 entries, oldest first. Never holds a password.
     pub log: VecDeque<LogEntry>,
+    pub record: RecordView,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -479,11 +481,13 @@ impl Controller {
             b.stop_streamer();
             self.try_start_stream();
         }
+        self.record_on_new_engine();
     }
 
     /// `ProgramTapReady`: the main device opened or changed. Take the new ring; a live stream
     /// moves to it (the streamer restarts and reconnects).
     pub(super) fn program_tap_ready(&mut self) {
+        self.record_tap_ready();
         let Some((c, rate)) = self.engine.program_tap() else { return };
         let b = &mut self.broadcast;
         if b.streamer.is_some() {
@@ -802,6 +806,9 @@ impl Controller {
     pub(super) fn set_broadcast_setting(&mut self, key: &str, value: &str) -> Option<CtlResult> {
         let num = || value.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or(CtlError::InvalidValue);
         let flag = || value.parse::<bool>().map_err(|_| CtlError::InvalidValue);
+        if let Some(r) = self.set_record_setting(key, value) {
+            return Some(r);
+        }
         let b = &mut self.broadcast;
         let stored: CtlResult<String> = match key {
             "programVolume" => return Some(num().and_then(|v| self.set_program_volume(v))),
@@ -871,6 +878,7 @@ impl Controller {
         while let Ok(m) = self.broadcast.rx.try_recv() {
             self.on_stream_msg(m);
         }
+        self.tick_record();
         let b = &self.broadcast;
         if since(now, b.last_emit) < STATE_EVERY {
             return;
@@ -936,6 +944,11 @@ impl Controller {
         }
     }
 
+    pub(super) fn broadcast_log(&mut self, level: &'static str, msg: String) {
+        self.broadcast.log(level, msg);
+        self.dirty = true;
+    }
+
     pub fn broadcast_view(&self) -> BroadcastView {
         let b = &self.broadcast;
         BroadcastView {
@@ -984,6 +997,7 @@ impl Controller {
             buffer_ms: if b.tap_rate > 0 { b.buffered as f64 / 2.0 * 1000.0 / b.tap_rate as f64 } else { 0.0 },
             // ponytail: cloned on every view (<=30 Hz, 200 short entries); send deltas if it shows.
             log: b.log.clone(),
+            record: self.record.view(),
         }
     }
 }

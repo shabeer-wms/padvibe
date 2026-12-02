@@ -77,6 +77,17 @@ pub fn stream_stop(core: Shared<'_>) -> Res {
     core.with(|c| c.stream_stop())
 }
 
+/// Records the Program mix to a file, live or not.
+#[tauri::command(async)]
+pub fn record_start(core: Shared<'_>) -> Res {
+    ctl(&core, |c| c.record_start())
+}
+
+#[tauri::command(async)]
+pub fn record_stop(core: Shared<'_>) -> Res {
+    core.with(|c| c.record_stop())
+}
+
 #[tauri::command(async)]
 pub fn stream_set_title(core: Shared<'_>, text: String) -> Res {
     core.with(|c| c.stream_set_title(&text))

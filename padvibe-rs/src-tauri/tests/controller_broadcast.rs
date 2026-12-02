@@ -604,3 +604,150 @@ fn auto_connect_goes_live_with_the_last_profile_at_launch() {
     assert!(logged(&r, "info", &format!("Auto-connect: going live with profile {id}")));
     r.ctl.stream_stop();
 }
+
+// ---------------------------------------------------------------- recording the Program mix
+
+fn record_setup(r: &mut Rig, format: &str) -> std::path::PathBuf {
+    let dir = r.dir.path().join("recordings");
+    r.ctl.set_setting("recordDir", dir.to_str().unwrap()).unwrap();
+    r.ctl.set_setting("recordFormat", format).unwrap();
+    dir
+}
+
+fn recorded(r: &Rig) -> u64 {
+    r.ctl.broadcast_view().record.elapsed_s
+}
+
+fn files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut f: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    f.sort();
+    f
+}
+
+/// A decodable stereo file of at least `seconds` that holds the tone.
+fn assert_tone(path: &Path, seconds: f64) {
+    let d = padvibe_lib::audio::decode::decode_file(path).unwrap();
+    assert_eq!(d.channels, 2);
+    let got = d.frames as f64 / d.sample_rate as f64;
+    assert!(got >= seconds, "{got} s in {}", path.display());
+    assert!(d.samples.iter().any(|s| s.abs() > 0.2), "silent: {}", path.display());
+}
+
+#[test]
+fn records_without_going_live_and_stop_finalises_a_file_that_is_never_overwritten() {
+    let mut r = rig();
+    for format in ["wav", "mp3"] {
+        let dir = record_setup(&mut r, format);
+        for _ in 0..2 {
+            r.ctl.record_start().unwrap();
+            r.ctl.play_pad(0).unwrap();
+            r.until("a second recorded", |r| recorded(r) >= 1);
+            assert!(r.ctl.broadcast_view().record.recording);
+            r.ctl.record_stop();
+            r.until("saved", |r| logged(r, "info", &format!("Recording saved: {}", r.ctl.broadcast_view().record.file.unwrap())));
+            r.ctl.stop_all();
+        }
+        assert_eq!(r.state(), "idle");
+        let made: Vec<_> = files(&dir).into_iter().filter(|p| p.extension().unwrap() == format).collect();
+        assert_eq!(made.len(), 2, "two recordings, two files: {made:?}");
+        for f in made {
+            assert!(f.file_name().unwrap().to_str().unwrap().starts_with("PadVibe 20"));
+            assert_tone(&f, 0.9);
+        }
+    }
+    assert_eq!(r.ctl.set_setting("recordFormat", "flac"), Err(CtlError::InvalidValue));
+    assert_eq!(r.ctl.set_setting("recordBitrate", "100"), Err(CtlError::InvalidValue));
+}
+
+#[test]
+fn recording_and_the_stream_run_together_and_stop_independently() {
+    let (srv, port) = Server::start();
+    let mut r = rig();
+    let dir = record_setup(&mut r, "wav");
+    let id = r.ctl.stream_profile_save(profile(port), Some(PASSWORD.into())).unwrap();
+    r.ctl.stream_go_live(id).unwrap();
+    r.until("live", |r| r.state() == "live");
+    r.ctl.play_pad(0).unwrap();
+    r.ctl.record_start().unwrap();
+    r.until("a second recorded", |r| recorded(r) >= 1);
+    assert_eq!(r.state(), "live");
+    assert_eq!(srv.sources.load(Ordering::SeqCst), 1, "recording did not restart the stream");
+    let sent = srv.bodies.lock().unwrap()[0].len();
+    r.ctl.stream_stop();
+    r.until("off air", |r| r.state() == "idle");
+    assert!(sent > 0);
+    let at = recorded(&r);
+    r.until("still recording off air", |r| recorded(r) > at);
+    r.ctl.record_stop();
+    r.until("saved", |r| logged(r, "info", "Recording saved"));
+    assert_tone(&files(&dir)[0], 1.0);
+}
+
+#[test]
+fn quitting_finalises_the_recording() {
+    let mut r = rig();
+    let dir = record_setup(&mut r, "mp3");
+    r.ctl.record_start().unwrap();
+    r.ctl.play_pad(0).unwrap();
+    r.until("a second recorded", |r| recorded(r) >= 1);
+    r.reopen(); // drops the controller
+    assert_tone(&files(&dir)[0], 0.9);
+}
+
+#[test]
+fn a_main_device_change_continues_the_recording_in_a_new_file() {
+    let mut r = rig();
+    let dir = record_setup(&mut r, "wav");
+    r.ctl.play_pad(0).unwrap(); // the system default is DEV
+    r.until("playing", |r| r.ctl.broadcast_view().program_peak.l > 0.1);
+    r.ctl.record_start().unwrap();
+    r.until("a second recorded", |r| recorded(r) >= 1);
+    r.ctl.select_global_device(Some(OTHER.into()));
+    r.until("recording goes on from the new device", |r| recorded(r) >= 2 && files(&dir).len() == 2);
+    r.ctl.record_stop();
+    r.until("saved", |r| logged(r, "info", &r.ctl.broadcast_view().record.file.map_or("?".into(), |f| format!("saved: {f}"))));
+    for f in files(&dir) {
+        assert!(padvibe_lib::audio::decode::decode_file(&f).unwrap().frames > 0);
+    }
+}
+
+/// A disk that fills up after a few kilobytes.
+struct FullDisk(usize);
+
+impl Write for FullDisk {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0 += b.len();
+        if self.0 > 20_000 {
+            return Err(std::io::Error::other("No space left on device"));
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl std::io::Seek for FullDisk {
+    fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+        Ok(0)
+    }
+}
+
+#[test]
+fn a_write_error_stops_the_recording_with_a_notice_and_leaves_the_stream_on_air() {
+    let (_srv, port) = Server::start();
+    let mut r = rig();
+    record_setup(&mut r, "wav");
+    r.ctl.set_record_opener(Box::new(|_| Ok(Box::new(FullDisk(0)))));
+    let id = r.ctl.stream_profile_save(profile(port), Some(PASSWORD.into())).unwrap();
+    r.ctl.stream_go_live(id).unwrap();
+    r.until("live", |r| r.state() == "live");
+    r.ctl.play_pad(0).unwrap();
+    r.ctl.record_start().unwrap();
+    r.until("recording failed", |r| !r.ctl.broadcast_view().record.recording);
+    let error = r.ctl.broadcast_view().record.error.expect("an error");
+    assert!(error.contains("Recording stopped") && error.contains("No space left"), "{error}");
+    assert!(r.em.notices.lock().unwrap().iter().any(|n| *n == error));
+    assert_eq!(r.state(), "live");
+    r.until("pad still playing", |r| r.ctl.broadcast_view().program_peak.l > 0.1);
+}

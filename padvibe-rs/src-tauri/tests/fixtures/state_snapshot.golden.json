@@ -135,6 +135,7 @@
     ],
     "cueDevice": null,
     "cueChannels": null,
+    "record": { "recording": false, "elapsedS": 0, "file": null, "error": null, "dir": "/music", "format": "mp3", "bitrate": 192 },
     "autoConnect": false,
     "kbps": 128.0,
     "bytesSent": 192000,

@@ -222,6 +222,8 @@ impl Ducker {
 
 pub struct ProgramBus {
     tap: Producer<f32>,
+    /// The recorder's copy of the tap, on its own ring.
+    record: Option<Producer<f32>>,
     ctl: Arc<ProgramCtl>,
     gain: Smoothed,
     duck: Ducker,
@@ -240,6 +242,7 @@ impl ProgramBus {
         let (tap, reader) = RingBuffer::new(rate.max(1) as usize * TAP_SECONDS * 2);
         let bus = ProgramBus {
             tap,
+            record: None,
             gain: Smoothed::new(ctl.volume(), rate),
             ctl,
             duck: Ducker::new(rate),
@@ -250,6 +253,14 @@ impl ProgramBus {
             monitor_pair: None,
         };
         (bus, reader)
+    }
+
+    /// Allocates: a second tap with the same audio, read independently of the first. Frames are
+    /// dropped when its reader is behind.
+    pub fn record_tap(&mut self, rate: u32) -> Consumer<f32> {
+        let (tap, reader) = RingBuffer::new(rate.max(1) as usize * TAP_SECONDS * 2);
+        self.record = Some(tap);
+        reader
     }
 
     /// Err (the input back) when full.
@@ -323,6 +334,12 @@ impl ProgramBus {
         }
         if let Ok(chunk) = self.tap.write_chunk_uninit(fit * 2) {
             chunk.fill_from_iter(music.iter().copied());
+        }
+        if let Some(record) = &mut self.record {
+            let fit = (record.slots() / 2).min(n);
+            if let Ok(chunk) = record.write_chunk_uninit(fit * 2) {
+                chunk.fill_from_iter(music.iter().copied());
+            }
         }
     }
 }

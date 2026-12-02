@@ -212,6 +212,7 @@ enum Cmd {
     SetInput(InputConfig),
     RemoveInput(u64),
     WantProgram,
+    WantRecord,
     Preload(Vec<String>),
     Quit,
     #[doc(hidden)]
@@ -442,6 +443,8 @@ struct Shared {
     input_devices: Mutex<Vec<DeviceInfo>>,
     /// The newest Program tap, until `program_tap` takes it.
     tap: Mutex<Option<(Consumer<f32>, u32)>>,
+    /// The newest record tap, until `record_tap` takes it.
+    rec_tap: Mutex<Option<(Consumer<f32>, u32)>>,
     inputs: Mutex<Vec<(u64, Arc<InputCtl>)>>,
     /// Test hook: decodes of these paths sleep this long first.
     slow_decodes: Mutex<HashMap<String, Duration>>,
@@ -730,6 +733,18 @@ impl EngineHandle {
             self.send(Cmd::WantProgram);
         }
         tap
+    }
+
+    /// Takes the newest record tap: the same audio as `program_tap`, on a second ring, so a
+    /// recording and a stream never share a reader. None when none is waiting.
+    pub fn record_tap(&self) -> Option<(Consumer<f32>, u32)> {
+        lk(&self.inner.shared.rec_tap).take()
+    }
+
+    /// Opens the main device if needed; `ProgramTapReady` follows when a record tap is (or
+    /// becomes) available.
+    pub fn want_record(&self) {
+        self.send(Cmd::WantRecord);
     }
 
     /// Program frames dropped because the tap's reader was behind (never blocks the callback).
@@ -1651,6 +1666,13 @@ impl Worker {
                 }
                 self.rewire();
             }
+            Cmd::WantRecord => {
+                self.want_program = true;
+                if let Some(rate) = lk(&self.shared.rec_tap).as_ref().map(|t| t.1) {
+                    self.emit(EngineEvent::ProgramTapReady { rate });
+                }
+                self.rewire();
+            }
             Cmd::Quit => {}
             Cmd::Panic => panic!("injected test panic"),
         }
@@ -2110,6 +2132,7 @@ impl Worker {
                     self.bus_gen += 1;
                     let (mut bus, tap) = ProgramBus::new(m.rate, self.program.clone());
                     bus.monitor_pair = self.main_pair;
+                    *lk(&self.shared.rec_tap) = Some((bus.record_tap(m.rate), m.rate));
                     let _ = self.events.send(EngineEvent::OutputRate(m.rate));
                     m.send(AudioCmd::SetSend(None));
                     m.send(AudioCmd::SetBus(Some(bus)));
