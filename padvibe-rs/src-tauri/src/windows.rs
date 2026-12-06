@@ -2,9 +2,8 @@
 //! The app menu is in `menu.rs`.
 
 use serde::Serialize;
-use tauri::{AppHandle, DragDropEvent, Manager, Runtime, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent};
+use tauri::{AppHandle, DragDropEvent, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent};
 
-use crate::events::emit_to_all;
 
 pub const TIMER: &str = "timer";
 pub const BROADCAST: &str = "broadcast";
@@ -91,7 +90,10 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
         // The Deck window takes file drops too (onto a playlist).
         WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) if matches!(window.label(), "main" | DECKS) => {
             let scale = window.scale_factor().unwrap_or(1.0);
-            emit_to_all(window.app_handle(), "file_drop", file_drop(paths, (position.x, position.y), scale));
+            // Only the window that got the drop: its position means nothing in the other window.
+            if let Err(e) = window.emit_to(window.label(), "file_drop", file_drop(paths, (position.x, position.y), scale)) {
+                tracing::warn!(error = %e, "file_drop emit failed");
+            }
         }
         // Closing the main window quits, even while the timer window is open.
         WindowEvent::Destroyed if window.label() == "main" => window.app_handle().exit(0),
