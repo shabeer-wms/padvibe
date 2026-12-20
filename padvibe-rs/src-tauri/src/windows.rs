@@ -89,7 +89,10 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     match event {
         // The Deck window takes file drops too (onto a playlist).
         WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) if matches!(window.label(), "main" | DECKS) => {
-            let scale = window.scale_factor().unwrap_or(1.0);
+            // macOS reports the position already in CSS pixels (wry divides nothing, tauri only
+            // labels it physical); Windows and Linux report physical pixels.
+            let scale = if cfg!(target_os = "macos") { 1.0 } else { window.scale_factor().unwrap_or(1.0) };
+            tracing::info!(files = paths.len(), x = position.x, y = position.y, scale, window = window.label(), "file dropped");
             // Only the window that got the drop: its position means nothing in the other window.
             if let Err(e) = window.emit_to(window.label(), "file_drop", file_drop(paths, (position.x, position.y), scale)) {
                 tracing::warn!(error = %e, "file_drop emit failed");

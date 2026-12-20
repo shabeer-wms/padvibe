@@ -31,6 +31,9 @@ impl Library {
         std::fs::create_dir_all(&self.dir)?;
 
         let mut dst = self.dir.join(base);
+        if dst.exists() && same_content(src, &dst) {
+            return Ok(dst); // the same file again: share the library copy, no `_<ms>` duplicate
+        }
         if dst.exists() {
             let stem = Path::new(base).file_stem().unwrap_or(base);
             let ext = Path::new(base).extension();
@@ -127,5 +130,25 @@ fn norm(p: &Path) -> PathBuf {
     match (clean.parent().and_then(|d| d.canonicalize().ok()), clean.file_name().map(OsStr::to_owned)) {
         (Some(dir), Some(name)) => dir.join(name),
         _ => clean,
+    }
+}
+
+/// Same length and the same bytes.
+fn same_content(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let (Ok(na), Ok(nb)) = (fa.read(&mut ba), fb.read(&mut bb)) else { return false };
+        if na != nb || ba[..na] != bb[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
     }
 }

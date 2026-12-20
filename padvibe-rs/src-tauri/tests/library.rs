@@ -177,3 +177,16 @@ fn remove_deletes_the_normalized_path_not_the_symlink_target() {
     assert!(!inside.exists(), "the library copy is the one deleted");
     assert_eq!(fs::read(&outside).unwrap(), b"user", "a file outside the library is never deleted");
 }
+
+#[test]
+fn importing_the_same_file_again_reuses_the_library_copy() {
+    let (_root, lib, originals) = setup();
+    let src = originals.join("clap.mp3");
+    write(&src, b"same bytes");
+    let first = lib.import(&src).unwrap();
+    assert_eq!(lib.import(&src).unwrap(), first);
+    let other = originals.join("sub");
+    fs::create_dir_all(&other).unwrap();
+    write(&other.join("clap.mp3"), b"same bytes");
+    assert_eq!(lib.import(&other.join("clap.mp3")).unwrap(), first, "another folder, same content");
+}
