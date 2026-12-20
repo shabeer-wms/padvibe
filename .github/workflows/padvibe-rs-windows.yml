@@ -8,7 +8,7 @@ on:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -35,6 +35,7 @@ jobs:
           # and the newer MSVC on the runner no longer finds them without the root on the include path.
           echo "CXXFLAGS=-I$(cygpath -m "$sdk")" >> "$GITHUB_ENV"
           echo "CFLAGS=-I$(cygpath -m "$sdk")" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-I$(cygpath -m "$sdk")" >> "$GITHUB_ENV"
       - name: Install UI dependencies
         working-directory: padvibe-rs/ui
         run: npm ci
