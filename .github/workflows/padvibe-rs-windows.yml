@@ -31,6 +31,10 @@ jobs:
           sdk="$RUNNER_TEMP/asio_unzip/ASIOSDK"
           test -d "$sdk/host" || { echo "ASIO SDK layout not found"; ls -R "$RUNNER_TEMP/asio_unzip" | head -30; exit 1; }
           echo "CPAL_ASIO_DIR=$(cygpath -w "$sdk")" >> "$GITHUB_ENV"
+          # The SDK headers include each other from the SDK root ("host/pc/asiolist.h", "common/iasiodrv.h"),
+          # and the newer MSVC on the runner no longer finds them without the root on the include path.
+          echo "CXXFLAGS=-I$(cygpath -m "$sdk")" >> "$GITHUB_ENV"
+          echo "CFLAGS=-I$(cygpath -m "$sdk")" >> "$GITHUB_ENV"
       - name: Install UI dependencies
         working-directory: padvibe-rs/ui
         run: npm ci
