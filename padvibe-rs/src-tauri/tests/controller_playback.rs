@@ -471,8 +471,12 @@ fn transport_is_20hz_only_while_playing() {
             r.ctl.tick();
         }
     };
+    ticks(&mut r, 10);
+    // One transport rides along with the first state; after that idle sends none.
+    let settled = r.em.transports.lock().unwrap().len();
+    assert!(settled <= 1, "{settled} transport events at start");
     ticks(&mut r, 100);
-    assert_eq!(r.em.transports.lock().unwrap().len(), 0, "idle sends no transport");
+    assert_eq!(r.em.transports.lock().unwrap().len(), settled, "idle sends no periodic transport");
 
     r.play_until_playing(0);
     r.em.transports.lock().unwrap().clear();

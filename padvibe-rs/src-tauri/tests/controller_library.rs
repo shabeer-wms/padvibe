@@ -820,3 +820,16 @@ fn a_pad_takes_its_file_name_until_it_is_renamed() {
     r.assign(0, "b.wav");
     assert_eq!(r.pad(0).name, "Intro");
 }
+
+#[test]
+fn a_pad_change_at_idle_resends_transport_so_the_ui_does_not_keep_the_old_state() {
+    let mut r = rig();
+    r.assign(0, "a.wav");
+    r.ms(40);
+    let t = r.em.transports.lock().unwrap().last().cloned().expect("transport sent with the state");
+    assert_eq!(t.pads[0].state, PadState::Stopped);
+    r.ctl.clear_pad(0).unwrap();
+    r.ms(40);
+    let t = r.em.transports.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(t.pads[0].state, PadState::Empty);
+}

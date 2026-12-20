@@ -54,8 +54,12 @@ export const onFileDrop = (cb: (e: FileDrop) => void): Promise<UnlistenFn> =>
  * Call once at startup; the returned function detaches everything.
  */
 export async function initStores(): Promise<() => void> {
+  let gotEvent = false;
   const unlisten = await Promise.all([
-    listen<StateSnapshot>('state', (e) => state.set(e.payload)),
+    listen<StateSnapshot>('state', (e) => {
+      gotEvent = true;
+      state.set(e.payload);
+    }),
     listen<TransportSnapshot>('transport', (e) => transport.set(e.payload)),
     listen<LevelsSnapshot>('levels', (e) => levels.set(e.payload)),
     listen<string>('notice', (e) => pushNotice(e.payload)),
@@ -64,7 +68,8 @@ export async function initStores(): Promise<() => void> {
   ]);
   const stopTheme = state.subscribe(($s) => $s && applyTheme($s.settings.themeMode));
   try {
-    state.set(await getState());
+    const first = await getState();
+    if (!gotEvent) state.set(first); // an event that arrived meanwhile is newer than this fetch
   } catch (err) {
     pushNotice(`Could not load state: ${err}`);
   }

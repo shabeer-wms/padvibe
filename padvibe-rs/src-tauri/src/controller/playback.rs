@@ -605,14 +605,18 @@ impl Controller {
     }
 
     pub(super) fn flush(&mut self, now: Instant) {
+        let mut state_sent = false;
         if self.dirty && since(now, self.last_state) >= STATE_EVERY {
             self.dirty = false;
             self.last_state = Some(now);
             self.emitter.state(&self.state_snapshot());
+            state_sent = true;
         }
         let active = !self.voices.is_empty()
             || self.tracks.values().any(|t| matches!(t.phase, Phase::Starting { .. } | Phase::Playing { .. }));
-        if (active && since(now, self.last_transport) >= TRANSPORT_EVERY) || (!active && self.was_active) {
+        // The UI lays the last transport pad states over the state snapshot, so a pad change at idle
+        // (a file dropped on it, a clear) must refresh transport too or the tile keeps its old state.
+        if (active && since(now, self.last_transport) >= TRANSPORT_EVERY) || (!active && self.was_active) || state_sent {
             self.last_transport = Some(now);
             self.emitter.transport(&self.transport_snapshot());
         }
